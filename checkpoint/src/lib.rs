@@ -889,6 +889,260 @@ pub fn require_header(
     Ok(())
 }
 
+/// Integer square root `floor(sqrt(coeff) * 10^scale)` stored between runs.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RootFile {
+    /// Schema version.
+    pub version: u32,
+    /// Binary that wrote the file, such as `"sqrt2"`.
+    pub tool: String,
+    /// Algorithm name, such as `"newton"`.
+    pub algo: String,
+    /// Significant digits in [`Self::text`], once a run has finished.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub digits: Option<u32>,
+    /// Finished digits, once a run has finished.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
+    /// Unrounded fixed-point digits, including guard digits.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seed: Option<String>,
+    /// Decimal scale of [`Self::root`], or of the finished seed.
+    pub scale: u32,
+    /// `floor(sqrt(coeff) * 10^scale)` while a run is still doubling.
+    #[serde(default, skip_serializing_if = "Option::is_none", with = "uint::opt")]
+    pub root: Option<BigUint>,
+}
+
+impl RootFile {
+    /// Checkpoint for a scale that is not the requested one yet.
+    pub fn in_progress(tool: &str, algo: &str, scale: u32, root: BigUint) -> Self {
+        Self {
+            version: VERSION,
+            tool: tool.to_string(),
+            algo: algo.to_string(),
+            digits: None,
+            text: None,
+            seed: None,
+            scale,
+            root: Some(root),
+        }
+    }
+
+    /// Finished root. The rounded text and the unrounded seed replace `root`.
+    pub fn finished(
+        tool: &str,
+        algo: &str,
+        digits: u32,
+        text: String,
+        seed: String,
+        scale: u32,
+    ) -> Self {
+        Self {
+            version: VERSION,
+            tool: tool.to_string(),
+            algo: algo.to_string(),
+            digits: Some(digits),
+            text: Some(text),
+            seed: Some(seed),
+            scale,
+            root: None,
+        }
+    }
+}
+
+/// Root produced by [`resume_isqrt`].
+pub struct SavedRoot {
+    /// `floor(sqrt(coeff) * 10^scale)`.
+    pub root: BigUint,
+    /// `root` is ahead of the file. The caller stores it once, with the digits.
+    pub persist: bool,
+}
+
+/// Parameters for [`resume_isqrt`].
+pub struct IsqrtResume<'a> {
+    /// Radicand coefficient. Square-root runs use 2, 3, or 5.
+    pub coeff: u32,
+    /// Integer root at scale 0, `floor(sqrt(coeff))`.
+    pub guess: u32,
+    /// Target scale, including guard digits.
+    pub scale: u32,
+    /// Checkpoint path.
+    pub path: &'a Path,
+    /// Expected `tool` header.
+    pub tool: &'a str,
+    /// Expected `algo` header.
+    pub algo: &'a str,
+}
+
+/// Continue `floor(sqrt(coeff) * 10^scale)` from `path`.
+///
+/// `lift` runs only when there is no write budget. It may turn a saved seed or
+/// a printed expansion into a root at `scale`. Intermediate scales are written
+/// without digits. A paused budget writes the current root and stops.
+pub fn resume_isqrt(
+    job: IsqrtResume<'_>,
+    limit: &mut Option<u32>,
+    lift: impl FnOnce(&CheckpointSummary) -> Option<BigUint>,
+) -> Result<Progress<SavedRoot>, String> {
+    if limit.is_none()
+        && let Some(saved) = read_summary(job.path)?
+    {
+        require_header(
+            job.path,
+            saved.version,
+            &saved.tool,
+            &saved.algo,
+            job.tool,
+            job.algo,
+        )?;
+        if let Some(root) = lift(&saved) {
+            return Ok(Progress::Finished(SavedRoot {
+                root,
+                persist: true,
+            }));
+        }
+    }
+
+    let (mut scale_now, mut root) = match load_json::<RootFile>(job.path)? {
+        None => (0, BigUint::from(job.guess)),
+        Some(file) => {
+            require_header(
+                job.path,
+                file.version,
+                &file.tool,
+                &file.algo,
+                job.tool,
+                job.algo,
+            )?;
+            match file.root {
+                Some(root) => (file.scale, root),
+                None => (0, BigUint::from(job.guess)),
+            }
+        }
+    };
+
+    if scale_now > job.scale {
+        let seed = root / BigUint::from(10u32).pow(scale_now - job.scale);
+        let root = isqrt_from_seed(
+            &square_radicand(job.coeff, job.scale),
+            seed,
+            job.scale,
+            job.scale,
+        );
+        return Ok(Progress::Finished(SavedRoot {
+            root,
+            persist: false,
+        }));
+    }
+    if scale_now == job.scale && job.scale > 0 {
+        return Ok(Progress::Finished(SavedRoot {
+            root,
+            persist: false,
+        }));
+    }
+
+    while scale_now < job.scale {
+        let next = if scale_now == 0 {
+            1.min(job.scale)
+        } else {
+            scale_now.saturating_mul(2).min(job.scale)
+        };
+        if next <= scale_now {
+            break;
+        }
+        let correct = scale_now.max(1);
+        let rad = square_radicand(job.coeff, next);
+        let seed = root * BigUint::from(10u32).pow(next - scale_now);
+        root = isqrt_from_seed(&rad, seed, correct, next);
+        scale_now = next;
+        if scale_now < job.scale || limit.is_some() {
+            let file = RootFile::in_progress(job.tool, job.algo, scale_now, root.clone());
+            if store_and_count(job.path, &file, limit)? {
+                return Ok(Progress::Paused);
+            }
+        }
+    }
+    Ok(Progress::Finished(SavedRoot {
+        root,
+        persist: limit.is_none(),
+    }))
+}
+
+/// Lift a decimal seed of `floor(sqrt(coeff) * 10^correct)` to `scale`.
+pub fn lift_isqrt_seed(coeff: u32, seed: &str, scale: u32) -> Option<BigUint> {
+    if seed.is_empty() || seed.bytes().any(|byte| !byte.is_ascii_digit()) {
+        return None;
+    }
+    let correct = u32::try_from(seed.len()).ok()?.saturating_sub(1).max(1);
+    let value = parse_uint_decimal(seed).ok()?;
+    lift_isqrt_value(coeff, value, correct, scale)
+}
+
+/// Lift printed significant digits of `sqrt(coeff)` to `floor(sqrt(coeff) * 10^scale)`.
+pub fn lift_isqrt_text(coeff: u32, text: &str, saved_digits: u32, scale: u32) -> Option<BigUint> {
+    let value = significant_integer(text, saved_digits)?;
+    let correct = saved_digits.saturating_sub(1).max(1);
+    lift_isqrt_value(coeff, value, correct, scale)
+}
+
+/// Seed or printed-text fast path for an integer square root.
+pub fn lift_saved_root(
+    coeff: u32,
+    scale: u32,
+    guard_digits: u32,
+    saved: &CheckpointSummary,
+) -> Option<BigUint> {
+    let requested = scale + 1 - guard_digits;
+    if let Some(seed) = saved.seed.as_deref()
+        && let Some(root) = lift_isqrt_seed(coeff, seed, scale)
+    {
+        return Some(root);
+    }
+    if let (Some(saved_digits), Some(text)) = (saved.digits, saved.text.as_deref())
+        && (1..requested).contains(&saved_digits)
+    {
+        return lift_isqrt_text(coeff, text, saved_digits, scale);
+    }
+    None
+}
+
+fn lift_isqrt_value(coeff: u32, value: BigUint, correct: u32, scale: u32) -> Option<BigUint> {
+    let shift = scale.checked_sub(correct)?;
+    let shifted = value * BigUint::from(10u32).pow(shift);
+    Some(isqrt_from_seed(
+        &square_radicand(coeff, scale),
+        shifted,
+        correct,
+        scale,
+    ))
+}
+
+fn square_radicand(coeff: u32, scale: u32) -> BigUint {
+    BigUint::from(coeff) * BigUint::from(10u32).pow(scale.saturating_mul(2))
+}
+
+/// Write `digits` and `text` on `pending`, or splice them into the file on disk.
+///
+/// `pending` is the state of a run that just finished and has not been written
+/// yet. `None` means that state is already stored, so only the output fields change.
+pub fn commit_output<T: Serialize>(
+    path: &Path,
+    digits: u32,
+    text: &str,
+    pending: Option<T>,
+    stamp: impl FnOnce(&mut T, u32, &str),
+) -> Result<(), String> {
+    match pending {
+        Some(mut state) => {
+            stamp(&mut state, digits, text);
+            store_json(path, &state)
+        }
+        None => store_output(path, digits, text),
+    }
+}
+
 fn temp_path(path: &Path) -> PathBuf {
     let mut name = path
         .file_name()

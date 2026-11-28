@@ -20,9 +20,9 @@
 
 use std::path::Path;
 
-use checkpoint::Progress;
+use checkpoint::{Progress, RootFile};
 use num_bigint::BigUint;
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 
 use num_traits::Zero;
 
@@ -59,7 +59,9 @@ fn run(
         Progress::Finished(saved) => (saved.root, saved.persist),
     };
     let (text, seed) = if persist {
-        checkpoint::display_and_seed(&scaled, digits, super::GUARD_DIGITS)?
+        let pair = checkpoint::display_and_seed(&scaled, digits, super::GUARD_DIGITS)?;
+        drop(scaled);
+        pair
     } else {
         (
             format_scaled_cbrt2(scaled, digits).map_err(str::to_string)?,
@@ -68,17 +70,10 @@ fn run(
     };
     if limit.is_none() {
         if persist {
-            let file = RootFile {
-                version: checkpoint::VERSION,
-                tool: "cbrt2".to_string(),
-                algo: name,
-                digits: Some(digits),
-                text: Some(text.clone()),
-                seed: Some(seed),
-                scale,
-                root: None,
-            };
-            checkpoint::store_json(path, &file)?;
+            checkpoint::store_json(
+                path,
+                &RootFile::finished("cbrt2", &name, digits, text.clone(), seed, scale),
+            )?;
         } else {
             checkpoint::store_output(path, digits, &text)?;
         }
@@ -88,23 +83,6 @@ fn run(
 
 fn save<T: Serialize>(path: &Path, value: &T, limit: &mut Option<u32>) -> Result<bool, String> {
     checkpoint::store_and_count(path, value, limit)
-}
-
-#[derive(Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct RootFile {
-    version: u32,
-    tool: String,
-    algo: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    digits: Option<u32>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    text: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    seed: Option<String>,
-    scale: u32,
-    #[serde(default, skip_serializing_if = "Option::is_none", with = "checkpoint::uint::opt")]
-    root: Option<BigUint>,
 }
 
 struct SavedRoot {
@@ -143,7 +121,7 @@ fn cube_root(
             }));
         }
     }
-    let (mut scale_now, mut root) = match checkpoint::load_json::<RootFile>(path)? {
+    let (mut scale_now, mut root) = match checkpoint::load_json::<checkpoint::RootFile>(path)? {
         None => (0, BigUint::from(1u32)),
         Some(file) => {
             checkpoint::require_header(path, file.version, &file.tool, &file.algo, "cbrt2", algo)?;
@@ -184,16 +162,7 @@ fn cube_root(
         root = icbrt_from_seed(&rad, seed, correct, next, halley);
         scale_now = next;
         if scale_now < scale || limit.is_some() {
-            let file = RootFile {
-                version: checkpoint::VERSION,
-                tool: "cbrt2".to_string(),
-                algo: algo.to_string(),
-                digits: None,
-                text: None,
-                seed: None,
-                scale: scale_now,
-                root: Some(root.clone()),
-            };
+            let file = RootFile::in_progress("cbrt2", algo, scale_now, root.clone());
             if save(path, &file, limit)? {
                 return Ok(Progress::Paused);
             }
@@ -329,6 +298,9 @@ mod tests {
             let path = scratch("fresh");
             let text = format_cbrt2_resumable(25, algo, &path).unwrap();
             assert_eq!(text, format_cbrt2_with_algo(25, algo).unwrap(), "{algo:?}");
+            let raw = std::fs::read_to_string(&path).unwrap();
+            assert!(raw.contains("\"digits\": 25"), "{algo:?}");
+            assert!(raw.contains(&format!("\"text\": \"{text}\"")), "{algo:?}");
         }
     }
 
@@ -339,8 +311,10 @@ mod tests {
             format_cbrt2_resumable(12, algo, &path).unwrap();
             let extended = format_cbrt2_resumable(30, algo, &path).unwrap();
             assert_eq!(extended, format_cbrt2_with_algo(30, algo).unwrap());
+            let before = std::fs::read(&path).unwrap();
             let shrunk = format_cbrt2_resumable(8, algo, &path).unwrap();
             assert_eq!(shrunk, format_cbrt2_with_algo(8, algo).unwrap());
+            assert_eq!(std::fs::read(&path).unwrap(), before);
         }
     }
 
@@ -350,8 +324,34 @@ mod tests {
             let path = scratch("pause");
             pause(20, algo, &path, 1);
             assert!(path.is_file());
+            let partial = std::fs::read_to_string(&path).unwrap();
+            assert!(!partial.contains("\"digits\""), "{algo:?} {partial}");
+            assert!(!partial.contains("\"text\""), "{algo:?}");
             let text = format_cbrt2_resumable(20, algo, &path).unwrap();
             assert_eq!(text, format_cbrt2_with_algo(20, algo).unwrap());
         }
+    }
+
+    #[test]
+    fn rejects_a_foreign_or_unknown_checkpoint() {
+        let path = scratch("foreign");
+        std::fs::write(
+            &path,
+            "{\n  \"version\": 1,\n  \"tool\": \"pi\",\n  \"algo\": \"newton\",\n  \"scale\": 1,\n  \"root\": \"0x1\"\n}\n",
+        )
+        .unwrap();
+        let before = std::fs::read(&path).unwrap();
+        let err = format_cbrt2_resumable(10, Cbrt2Algo::Newton, &path).unwrap_err();
+        assert!(err.contains("this run is cbrt2 newton"), "{err}");
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+
+        std::fs::write(
+            &path,
+            "{\n  \"version\": 1,\n  \"tool\": \"cbrt2\",\n  \"algo\": \"newton\",\n  \"scale\": 1,\n  \"root\": \"0x1\",\n  \"extra\": true\n}\n",
+        )
+        .unwrap();
+        let before = std::fs::read(&path).unwrap();
+        assert!(format_cbrt2_resumable(10, Cbrt2Algo::Newton, &path).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), before);
     }
 }

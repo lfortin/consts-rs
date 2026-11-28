@@ -76,11 +76,10 @@ pub fn format_e(digits: u32) -> Result<String, &'static str> {
 /// digit is rounded half up.
 pub fn format_e_with_algo(digits: u32, algo: EAlgo) -> Result<String, &'static str> {
     let scale = scale_for_digits(digits)?;
-    let one = BigUint::from(10u32).pow(scale);
     let e_scaled = match algo {
-        EAlgo::Taylor => e_taylor(&one),
-        EAlgo::BinarySplit => e_binary_split(&one, scale),
-        EAlgo::Cf => e_continued_fraction(&one, scale),
+        EAlgo::Taylor => e_taylor(BigUint::from(10u32).pow(scale)),
+        EAlgo::BinarySplit => e_binary_split(scale),
+        EAlgo::Cf => e_continued_fraction(scale),
     };
     format_scaled_e(e_scaled, digits)
 }
@@ -111,8 +110,8 @@ fn format_scaled_e(e_scaled: BigUint, digits: u32) -> Result<String, &'static st
     Ok(text)
 }
 
-fn e_taylor(one: &BigUint) -> BigUint {
-    let mut term = one.clone();
+fn e_taylor(one: BigUint) -> BigUint {
+    let mut term = one;
     let mut total = term.clone();
     let mut k = 1u32;
     loop {
@@ -126,9 +125,10 @@ fn e_taylor(one: &BigUint) -> BigUint {
     total
 }
 
-fn e_binary_split(one: &BigUint, scale: u32) -> BigUint {
+fn e_binary_split(scale: u32) -> BigUint {
     let split = split_factorial(0, term_count(scale));
     // Partial sum of Σ 1/k! is t/q. Numerator factors are all 1.
+    let one = BigUint::from(10u32).pow(scale);
     (split.t * one) / split.q
 }
 
@@ -138,7 +138,7 @@ fn e_binary_split(one: &BigUint, scale: u32) -> BigUint {
 /// `a_{3m-2} = 1`, `a_{3m-1} = 2m`, `a_{3m} = 1`. The product of the transfer
 /// matrices `[[a_k, 1], [1, 0]]` is computed by binary splitting. Most partial
 /// quotients are 1, so those factors stay additions.
-fn e_continued_fraction(one: &BigUint, scale: u32) -> BigUint {
+fn e_continued_fraction(scale: u32) -> BigUint {
     let needed_bits = convergent_bits(scale);
     let mut terms = 4u32;
     let mat = loop {
@@ -146,11 +146,12 @@ fn e_continued_fraction(one: &BigUint, scale: u32) -> BigUint {
         if mat.q.bits() >= needed_bits {
             break mat;
         }
-        if terms > needed_bits as u32 {
+        if u64::from(terms) > needed_bits {
             break extend_e_cf(mat, terms, needed_bits);
         }
         terms = terms.saturating_mul(2);
     };
+    let one = BigUint::from(10u32).pow(scale);
     (mat.p * one) / mat.q
 }
 

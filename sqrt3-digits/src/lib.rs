@@ -77,10 +77,9 @@ pub fn format_sqrt3(digits: u32) -> Result<String, &'static str> {
 /// decimal point after the leading `1`. The last digit is rounded half up.
 pub fn format_sqrt3_with_algo(digits: u32, algo: Sqrt3Algo) -> Result<String, &'static str> {
     let scale = scale_for_digits(digits)?;
-    let one = BigUint::from(10u32).pow(scale);
     let sqrt3_scaled = match algo {
-        Sqrt3Algo::Newton => sqrt3_newton(&one),
-        Sqrt3Algo::Cf => sqrt3_cf(&one, scale),
+        Sqrt3Algo::Newton => sqrt3_newton(scale),
+        Sqrt3Algo::Cf => sqrt3_cf(scale),
     };
     format_scaled_sqrt3(sqrt3_scaled, digits)
 }
@@ -112,9 +111,9 @@ fn format_scaled_sqrt3(sqrt3_scaled: BigUint, digits: u32) -> Result<String, &'s
 }
 
 /// `floor(√3 * 10^scale)` by Newton-Raphson.
-fn sqrt3_newton(one: &BigUint) -> BigUint {
+fn sqrt3_newton(scale: u32) -> BigUint {
     // floor(√3 * 10^scale) = isqrt(3 * 10^(2*scale))
-    let radicand = BigUint::from(3u32) * one * one;
+    let radicand = BigUint::from(3u32) * BigUint::from(10u32).pow(scale.saturating_mul(2));
     isqrt_newton(&radicand)
 }
 
@@ -175,7 +174,7 @@ fn isqrt_u128(n: u128) -> u128 {
 /// √3 = [1; 1, 2, 1, 2, …]. Those convergents include `p/q` in
 /// `(2 + √3)^k = p + q√3`, computed by exponentiation by squaring rather than
 /// one addition per term.
-fn sqrt3_cf(one: &BigUint, scale: u32) -> BigUint {
+fn sqrt3_cf(scale: u32) -> BigUint {
     let needed_bits = convergent_bits(scale);
     // log2(q_k) ≈ k log2(2+√3) - log2(2√3), and 1/log2(2+√3) < 5264/10000.
     let k = (needed_bits + 2) * 5264 / 10_000 + 1;
@@ -187,6 +186,7 @@ fn sqrt3_cf(one: &BigUint, scale: u32) -> BigUint {
         p = p_next;
         q = q_next;
     }
+    let one = BigUint::from(10u32).pow(scale);
     (p * one) / q
 }
 

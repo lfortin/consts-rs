@@ -82,11 +82,10 @@ pub fn format_golden(digits: u32) -> Result<String, &'static str> {
 /// last digit is rounded half up.
 pub fn format_golden_with_algo(digits: u32, algo: GoldenAlgo) -> Result<String, &'static str> {
     let scale = scale_for_digits(digits)?;
-    let one = BigUint::from(10u32).pow(scale);
     let phi_scaled = match algo {
-        GoldenAlgo::Newton => phi_from_sqrt5(&one, sqrt5_newton(&one)),
-        GoldenAlgo::Isqrt => phi_from_sqrt5(&one, sqrt5_isqrt(&one)),
-        GoldenAlgo::Cf => golden_continued_fraction(&one),
+        GoldenAlgo::Newton => phi_from_sqrt5(scale, sqrt5_newton(scale)),
+        GoldenAlgo::Isqrt => phi_from_sqrt5(scale, sqrt5_isqrt(scale)),
+        GoldenAlgo::Cf => golden_continued_fraction(scale),
     };
     format_scaled_golden(phi_scaled, digits)
 }
@@ -117,20 +116,21 @@ fn format_scaled_golden(phi_scaled: BigUint, digits: u32) -> Result<String, &'st
     Ok(text)
 }
 
-fn phi_from_sqrt5(one: &BigUint, sqrt5_scaled: BigUint) -> BigUint {
+fn phi_from_sqrt5(scale: u32, sqrt5_scaled: BigUint) -> BigUint {
     // φ * 10^scale = (10^scale + √5 * 10^scale) / 2
+    let one = BigUint::from(10u32).pow(scale);
     (one + sqrt5_scaled) >> 1
 }
 
 /// `floor(√5 * 10^scale)` by Newton-Raphson.
-fn sqrt5_newton(one: &BigUint) -> BigUint {
-    let radicand = BigUint::from(5u32) * one * one;
+fn sqrt5_newton(scale: u32) -> BigUint {
+    let radicand = BigUint::from(5u32) * BigUint::from(10u32).pow(scale.saturating_mul(2));
     isqrt_newton(&radicand)
 }
 
 /// `floor(√5 * 10^scale)` by integer square root.
-fn sqrt5_isqrt(one: &BigUint) -> BigUint {
-    let radicand = BigUint::from(5u32) * one * one;
+fn sqrt5_isqrt(scale: u32) -> BigUint {
+    let radicand = BigUint::from(5u32) * BigUint::from(10u32).pow(scale.saturating_mul(2));
     isqrt_newton(&radicand)
 }
 
@@ -192,10 +192,10 @@ fn isqrt_u128(n: u128) -> u128 {
 /// `F_{n+1}/F_n`. `F_n` comes from fast doubling. The error of `p/q` is less
 /// than `1/(q q_next)`, and `q_next > q`, so a denominator whose bit length
 /// reaches `bit_limit` is already closer than half a unit at this scale.
-fn golden_continued_fraction(one: &BigUint) -> BigUint {
-    // half_unit is 2 * 10^scale. Once q.bits() reaches half_unit.bits()/2 + 2,
-    // 2^(2*(q.bits()-1)) exceeds half_unit and the error is under half a unit.
-    let bit_limit = (one * 2u32).bits() / 2 + 2;
+fn golden_continued_fraction(scale: u32) -> BigUint {
+    // Once q.bits() reaches this limit, 2^(2*(q.bits()-1)) exceeds 2 * 10^scale
+    // and the error is under half a unit. The limit matches `(2 * 10^scale).bits() / 2 + 2`.
+    let bit_limit = golden_bit_limit(scale);
     // F_n ≈ φ^n / √5, and 1/log2(φ) < 14405/10000.
     let n = (bit_limit + 2) * 14_405 / 10_000 + 1;
     let (mut q, mut p) = fib_pair(n.max(2));
@@ -203,7 +203,33 @@ fn golden_continued_fraction(one: &BigUint) -> BigUint {
         let p_next = &p + &q;
         q = std::mem::replace(&mut p, p_next);
     }
+    let one = BigUint::from(10u32).pow(scale);
     (p * one) / q
+}
+
+/// Bit length at which a Fibonacci denominator is closer than half a unit.
+///
+/// Equal to `(2 * 10^scale).bits() / 2 + 2` without building that integer.
+pub(crate) fn golden_bit_limit(scale: u32) -> u64 {
+    pow10_bits(scale).div_ceil(2) + 2
+}
+
+/// `floor(log2(10^scale)) + 1`, the bit length of `10^scale`.
+fn pow10_bits(scale: u32) -> u64 {
+    // log2(10) = 3 + ε, with ε * 2^128 floored below. The truncation misses
+    // floor(scale * log2(10)) only if the fractional part is under 2^-96, and
+    // no scale that fits in u32 comes that close.
+    const FRAC_HI: u64 = 0x5269_E12F_346E_2BF9;
+    const FRAC_LO: u64 = 0x24AF_DBFD_36BF_6D33;
+    let n = u128::from(scale);
+    let hi = n * u128::from(FRAC_HI);
+    let lo = n * u128::from(FRAC_LO);
+    let hi_top = hi >> 64;
+    let hi_bot = hi & ((1u128 << 64) - 1);
+    let (_, carry) = (hi_bot << 64).overflowing_add(lo);
+    let floor_frac = hi_top + u128::from(carry);
+    let floor_log = u128::from(scale) * 3 + floor_frac;
+    u64::try_from(floor_log).unwrap_or(u64::MAX) + 1
 }
 
 /// `(F(n), F(n+1))` by fast doubling.
@@ -272,6 +298,15 @@ mod tests {
         assert_eq!(isqrt_newton(&(&square - 1u32)), &root - 1u32);
         let wide_bits = (BigUint::from(1u32) << 4_096) - 1u32;
         assert_eq!(isqrt_newton(&wide_bits), wide_bits.sqrt());
+    }
+
+    #[test]
+    fn bit_limit_matches_twice_ten_to_the_scale() {
+        for scale in [0u32, 1, 2, 5, 19, 20, 40, 100, 250] {
+            let twice = BigUint::from(2u32) * BigUint::from(10u32).pow(scale);
+            let expected = twice.bits() / 2 + 2;
+            assert_eq!(golden_bit_limit(scale), expected, "scale {scale}");
+        }
     }
 
     #[test]

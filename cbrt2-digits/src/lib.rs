@@ -79,10 +79,9 @@ pub fn format_cbrt2(digits: u32) -> Result<String, &'static str> {
 /// digit is rounded half up.
 pub fn format_cbrt2_with_algo(digits: u32, algo: Cbrt2Algo) -> Result<String, &'static str> {
     let scale = scale_for_digits(digits)?;
-    let one = BigUint::from(10u32).pow(scale);
     let cbrt2_scaled = match algo {
-        Cbrt2Algo::Newton => cbrt2_newton(&one),
-        Cbrt2Algo::Halley => cbrt2_halley(&one),
+        Cbrt2Algo::Newton => cbrt2_newton(scale),
+        Cbrt2Algo::Halley => cbrt2_halley(scale),
     };
     format_scaled_cbrt2(cbrt2_scaled, digits)
 }
@@ -114,10 +113,9 @@ fn format_scaled_cbrt2(cbrt2_scaled: BigUint, digits: u32) -> Result<String, &'s
 }
 
 /// `floor(∛2 * 10^scale)` by Newton-Raphson.
-fn cbrt2_newton(one: &BigUint) -> BigUint {
+fn cbrt2_newton(scale: u32) -> BigUint {
     // floor(∛2 * 10^scale) = icbrt(2 * 10^(3*scale))
-    let radicand = BigUint::from(2u32) * one * one * one;
-    icbrt_newton(&radicand)
+    icbrt_newton(&cube_radicand(scale))
 }
 
 /// Floor of the cube root of `n`, by precision-doubling Newton steps.
@@ -126,9 +124,12 @@ fn icbrt_newton(n: &BigUint) -> BigUint {
 }
 
 /// `floor(∛2 * 10^scale)` by Halley's method.
-fn cbrt2_halley(one: &BigUint) -> BigUint {
-    let radicand = BigUint::from(2u32) * one * one * one;
-    icbrt_halley(&radicand)
+fn cbrt2_halley(scale: u32) -> BigUint {
+    icbrt_halley(&cube_radicand(scale))
+}
+
+fn cube_radicand(scale: u32) -> BigUint {
+    BigUint::from(2u32) * BigUint::from(10u32).pow(scale.saturating_mul(3))
 }
 
 /// Floor of the cube root of `n`, by precision-doubling Halley steps.

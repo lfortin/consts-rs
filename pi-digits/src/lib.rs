@@ -77,11 +77,10 @@ pub fn format_pi(digits: u32) -> Result<String, &'static str> {
 /// decimal point after the leading `3`, and the last digit is rounded half up.
 pub fn format_pi_with_algo(digits: u32, algo: PiAlgo) -> Result<String, &'static str> {
     let scale = scale_for_digits(digits)?;
-    let one = BigUint::from(10u32).pow(scale);
     let pi_scaled = match algo {
-        PiAlgo::Machin => pi_machin(&one),
-        PiAlgo::BinarySplit => pi_binary_split(&one, scale),
-        PiAlgo::Chudnovsky => compute_pi_chudnovsky(&one, scale),
+        PiAlgo::Machin => pi_machin(BigUint::from(10u32).pow(scale)),
+        PiAlgo::BinarySplit => pi_binary_split(scale),
+        PiAlgo::Chudnovsky => compute_pi_chudnovsky(scale),
     };
     format_scaled_pi(pi_scaled, digits)
 }
@@ -112,9 +111,10 @@ fn format_scaled_pi(pi_scaled: BigUint, digits: u32) -> Result<String, &'static 
     Ok(text)
 }
 
-fn pi_machin(one: &BigUint) -> BigUint {
-    let atan5 = arctan_reciprocal(5, one);
-    let atan239 = arctan_reciprocal(239, one);
+fn pi_machin(one: BigUint) -> BigUint {
+    let atan5 = arctan_reciprocal(5, &one);
+    let atan239 = arctan_reciprocal(239, &one);
+    drop(one);
     // pi/4 = 4*arctan(1/5) - arctan(1/239)
     (atan5 * 4u32 - atan239) * 4u32
 }
@@ -149,15 +149,24 @@ fn arctan_reciprocal(x: u32, one: &BigUint) -> BigUint {
     total
 }
 
-fn pi_binary_split(one: &BigUint, scale: u32) -> BigUint {
-    let atan5 = arctan_binary_split(5, one, scale);
-    let atan239 = arctan_binary_split(239, one, scale);
+fn pi_binary_split(scale: u32) -> BigUint {
+    let atan5 = arctan_parts(5, scale);
+    let atan239 = arctan_parts(239, scale);
+    let one = BigUint::from(10u32).pow(scale);
+    let atan5 = atan_scaled(5, &one, atan5);
+    let atan239 = atan_scaled(239, &one, atan239);
+    drop(one);
     // pi/4 = 4*arctan(1/5) - arctan(1/239)
     (atan5 * 4u32 - atan239) * 4u32
 }
 
-/// Integer approximation of arctan(1/x) * `one` via binary splitting.
-fn arctan_binary_split(x: u32, one: &BigUint, scale: u32) -> BigUint {
+struct AtanParts {
+    t: BigUint,
+    denom: BigUint,
+}
+
+/// Numerator and denominator of arctan(1/x), before scaling by `10^scale`.
+fn arctan_parts(x: u32, scale: u32) -> AtanParts {
     let terms = terms_needed(x, scale);
     let x_int = BigUint::from(x);
     let y = &x_int * &x_int;
@@ -166,10 +175,15 @@ fn arctan_binary_split(x: u32, one: &BigUint, scale: u32) -> BigUint {
         .t
         .to_biguint()
         .expect("arctan series starting at zero is positive");
+    AtanParts {
+        t,
+        denom: split.q * split.p,
+    }
+}
+
+fn atan_scaled(x: u32, one: &BigUint, parts: AtanParts) -> BigUint {
     // Partial sum = t / (q * x^(2*terms-1)) = (t * x) / (q * y^terms).
-    let numerator = t * one * &x_int;
-    let denominator = split.q * split.p;
-    numerator / denominator
+    (parts.t * one * BigUint::from(x)) / parts.denom
 }
 
 /// Number of arctan terms so the omitted tail is below one unit at `scale`.
@@ -205,7 +219,7 @@ const CHUD_C: u32 = 640_320;
 ///
 /// `426880 √10005 / π = Σ (-1)^k (6k)! (A + Bk) / ((3k)! (k!)^3 C^(3k))`.
 /// Binary splitting computes that sum as `t/q`, then one division yields pi.
-fn compute_pi_chudnovsky(one: &BigUint, scale: u32) -> BigUint {
+fn compute_pi_chudnovsky(scale: u32) -> BigUint {
     let c = BigUint::from(CHUD_C);
     let q_factor = (&c * &c * c) / 24u32;
     let split = split_chudnovsky(0, chudnovsky_terms(scale), &q_factor);
@@ -214,7 +228,13 @@ fn compute_pi_chudnovsky(one: &BigUint, scale: u32) -> BigUint {
         .to_biguint()
         .expect("Chudnovsky sum starting at zero is positive");
     // π * 10^scale = 426880 * √(10005) * 10^scale * q / t
-    let sqrt_scaled = (BigUint::from(10005u32) * one * one).sqrt();
+    let sqrt_scaled = {
+        let n = {
+            let one = BigUint::from(10u32).pow(scale);
+            BigUint::from(10005u32) * &one * &one
+        };
+        n.sqrt()
+    };
     split.q * 426_880u32 * sqrt_scaled / t
 }
 

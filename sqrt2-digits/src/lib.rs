@@ -77,10 +77,9 @@ pub fn format_sqrt2(digits: u32) -> Result<String, &'static str> {
 /// decimal point after the leading `1`. The last digit is rounded half up.
 pub fn format_sqrt2_with_algo(digits: u32, algo: Sqrt2Algo) -> Result<String, &'static str> {
     let scale = scale_for_digits(digits)?;
-    let one = BigUint::from(10u32).pow(scale);
     let sqrt2_scaled = match algo {
-        Sqrt2Algo::Newton => sqrt2_newton(&one),
-        Sqrt2Algo::Cf => sqrt2_cf(&one, scale),
+        Sqrt2Algo::Newton => sqrt2_newton(scale),
+        Sqrt2Algo::Cf => sqrt2_cf(scale),
     };
     format_scaled_sqrt2(sqrt2_scaled, digits)
 }
@@ -112,9 +111,9 @@ fn format_scaled_sqrt2(sqrt2_scaled: BigUint, digits: u32) -> Result<String, &'s
 }
 
 /// `floor(√2 * 10^scale)` by Newton-Raphson.
-fn sqrt2_newton(one: &BigUint) -> BigUint {
+fn sqrt2_newton(scale: u32) -> BigUint {
     // floor(√2 * 10^scale) = isqrt(2 * 10^(2*scale))
-    let radicand = BigUint::from(2u32) * one * one;
+    let radicand = BigUint::from(2u32) * BigUint::from(10u32).pow(scale.saturating_mul(2));
     isqrt_newton(&radicand)
 }
 
@@ -174,7 +173,7 @@ fn isqrt_u128(n: u128) -> u128 {
 ///
 /// √2 = [1; 2, 2, 2, …]. Those convergents are `p/q` in `(1 + √2)^k = p + q√2`,
 /// computed by exponentiation by squaring rather than one addition per term.
-fn sqrt2_cf(one: &BigUint, scale: u32) -> BigUint {
+fn sqrt2_cf(scale: u32) -> BigUint {
     let needed_bits = convergent_bits(scale);
     // log2(q_k) ≈ k log2(1+√2) - log2(2√2), and 1/log2(1+√2) < 7865/10000.
     let k = (needed_bits + 2) * 7865 / 10_000 + 1;
@@ -186,6 +185,7 @@ fn sqrt2_cf(one: &BigUint, scale: u32) -> BigUint {
         p = p_next;
         q = q_next;
     }
+    let one = BigUint::from(10u32).pow(scale);
     (p * one) / q
 }
 

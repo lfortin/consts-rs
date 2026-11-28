@@ -64,26 +64,59 @@ fn run(
     {
         return Ok(Progress::Finished(text));
     }
-    let one = BigUint::from(10u32).pow(scale);
-    let scaled = match algo {
-        PiAlgo::Machin => match machin(&one, scale, path, &mut limit)? {
+    let (scaled, pending) = match algo {
+        PiAlgo::Machin => match machin(scale, path, &mut limit)? {
             Progress::Paused => return Ok(Progress::Paused),
             Progress::Finished(value) => value,
         },
-        PiAlgo::BinarySplit => match binary_split(&one, scale, path, &mut limit)? {
+        PiAlgo::BinarySplit => match binary_split(scale, path, &mut limit)? {
             Progress::Paused => return Ok(Progress::Paused),
             Progress::Finished(value) => value,
         },
-        PiAlgo::Chudnovsky => match chudnovsky(&one, scale, path, &mut limit)? {
+        PiAlgo::Chudnovsky => match chudnovsky(scale, path, &mut limit)? {
             Progress::Paused => return Ok(Progress::Paused),
             Progress::Finished(value) => value,
         },
     };
     let text = format_scaled_pi(scaled, digits).map_err(str::to_string)?;
     if limit.is_none() {
-        checkpoint::store_output(path, digits, &text)?;
+        match pending {
+            Saved::Ready => checkpoint::store_output(path, digits, &text)?,
+            Saved::Chud(state) => {
+                checkpoint::commit_output(path, digits, &text, Some(state), stamp_chud)?;
+            }
+            Saved::Split(state) => {
+                checkpoint::commit_output(path, digits, &text, Some(state), stamp_split)?;
+            }
+            Saved::Machin(state) => {
+                checkpoint::commit_output(path, digits, &text, Some(state), stamp_machin)?;
+            }
+        }
     }
     Ok(Progress::Finished(text))
+}
+
+enum Saved {
+    /// The series integers are already the finished checkpoint.
+    Ready,
+    Chud(ChudFile),
+    Split(BinarySplitFile),
+    Machin(MachinFile),
+}
+
+fn stamp_chud(state: &mut ChudFile, digits: u32, text: &str) {
+    state.digits = Some(digits);
+    state.text = Some(text.to_string());
+}
+
+fn stamp_split(state: &mut BinarySplitFile, digits: u32, text: &str) {
+    state.digits = Some(digits);
+    state.text = Some(text.to_string());
+}
+
+fn stamp_machin(state: &mut MachinFile, digits: u32, text: &str) {
+    state.digits = Some(digits);
+    state.text = Some(text.to_string());
 }
 
 fn save<T: Serialize>(path: &Path, value: &T, limit: &mut Option<u32>) -> Result<bool, String> {
@@ -118,14 +151,13 @@ struct ChudFile {
 }
 
 fn chudnovsky(
-    one: &BigUint,
     scale: u32,
     path: &Path,
     limit: &mut Option<u32>,
-) -> Result<Progress<BigUint>, String> {
+) -> Result<Progress<(BigUint, Saved)>, String> {
     let needed = super::chudnovsky_terms(scale);
-    if let Some(value) = chudnovsky_from_saved(one, scale, path, needed)? {
-        return Ok(Progress::Finished(value));
+    if let Some(value) = chudnovsky_from_saved(scale, path, needed)? {
+        return Ok(Progress::Finished((value, Saved::Ready)));
     }
     let c = BigUint::from(CHUD_C);
     let q_factor = (&c * &c * c) / 24u32;
@@ -164,11 +196,13 @@ fn chudnovsky(
         }
     };
 
+    let mut extended = false;
     while terms_done < needed {
         let end = checkpoint::next_doubling(u64::from(terms_done), u64::from(needed)) as u32;
         let block = split_chudnovsky(terms_done, end, &q_factor);
         split = merge_chudnovsky(split, block);
         terms_done = end;
+        extended = true;
         if (terms_done < needed || limit.is_some())
             && save(path, &chud_file(&split, terms_done, None), limit)?
         {
@@ -176,7 +210,22 @@ fn chudnovsky(
         }
     }
 
-    let (value, root) = chudnovsky_value(one, scale, &split, saved_root)?;
+    let root_current = saved_root
+        .as_ref()
+        .is_some_and(|(root_scale, _)| *root_scale == scale);
+    let (value, root) = {
+        let one = BigUint::from(10u32).pow(scale);
+        chudnovsky_value(one, scale, &split, saved_root)?
+    };
+    if !extended && root_current {
+        return Ok(Progress::Finished((value, Saved::Ready)));
+    }
+    if limit.is_none() {
+        return Ok(Progress::Finished((
+            value,
+            Saved::Chud(chud_file(&split, terms_done, Some((scale, root)))),
+        )));
+    }
     if save(
         path,
         &chud_file(&split, terms_done, Some((scale, root))),
@@ -184,7 +233,7 @@ fn chudnovsky(
     )? {
         return Ok(Progress::Paused);
     }
-    Ok(Progress::Finished(value))
+    Ok(Progress::Finished((value, Saved::Ready)))
 }
 
 fn chud_file(split: &ChudSplit, terms_done: u32, root: Option<(u32, BigUint)>) -> ChudFile {
@@ -208,7 +257,7 @@ fn chud_file(split: &ChudSplit, terms_done: u32, root: Option<(u32, BigUint)>) -
 }
 
 fn chudnovsky_value(
-    one: &BigUint,
+    one: BigUint,
     scale: u32,
     split: &ChudSplit,
     saved_root: Option<(u32, BigUint)>,
@@ -217,7 +266,8 @@ fn chudnovsky_value(
         .t
         .to_biguint()
         .ok_or("checkpoint Chudnovsky sum is negative")?;
-    let n = BigUint::from(10005u32) * one * one;
+    let n = BigUint::from(10005u32) * &one * &one;
+    drop(one);
     let sqrt_scaled = match saved_root {
         Some((root_scale, root)) => lift_root(&n, root, root_scale, scale),
         None => n.sqrt(),
@@ -244,7 +294,6 @@ fn lift_root(n: &BigUint, root: BigUint, root_scale: u32, scale: u32) -> BigUint
 /// The saved digits already approximate pi, so one or two Newton steps finish
 /// `sqrt(10005 * 10^(2*scale))` when no further Chudnovsky terms are required.
 fn chudnovsky_from_saved(
-    one: &BigUint,
     scale: u32,
     path: &Path,
     needed: u32,
@@ -280,6 +329,7 @@ fn chudnovsky_from_saved(
         .into_iter()
         .next()
         .ok_or("checkpoint Chudnovsky q is missing")?;
+    let one = BigUint::from(10u32).pow(scale);
     Ok(Some(chudnovsky_value_seeded(
         one,
         &q,
@@ -291,14 +341,15 @@ fn chudnovsky_from_saved(
 }
 
 fn chudnovsky_value_seeded(
-    one: &BigUint,
+    one: BigUint,
     q: &BigUint,
     t: &BigUint,
     text: &str,
     saved_digits: u32,
     scale: u32,
 ) -> Result<BigUint, String> {
-    let n = BigUint::from(10005u32) * one * one;
+    let n = BigUint::from(10005u32) * &one * &one;
+    drop(one);
     let sqrt_scaled =
         sqrt_from_saved_pi(&n, q, t, text, saved_digits, scale).unwrap_or_else(|| n.sqrt());
     Ok(q * 426_880u32 * sqrt_scaled / t)
@@ -366,11 +417,10 @@ struct BinarySplitFile {
 }
 
 fn binary_split(
-    one: &BigUint,
     scale: u32,
     path: &Path,
     limit: &mut Option<u32>,
-) -> Result<Progress<BigUint>, String> {
+) -> Result<Progress<(BigUint, Saved)>, String> {
     let mut state = match checkpoint::load_json::<BinarySplitFile>(path)? {
         None => BinarySplitFile {
             version: checkpoint::VERSION,
@@ -394,23 +444,35 @@ fn binary_split(
         }
     };
 
-    if advance_atan(true, 5, terms_needed(5, scale), path, &mut state, limit)? {
+    let needed239 = terms_needed(239, scale);
+    let defer_leading = limit.is_none() && state.atan239.terms_done >= needed239;
+    let leading = advance_atan(true, 5, terms_needed(5, scale), path, &mut state, limit, defer_leading)?;
+    if leading.paused {
         return Ok(Progress::Paused);
     }
-    if advance_atan(
-        false,
-        239,
-        terms_needed(239, scale),
-        path,
-        &mut state,
-        limit,
-    )? {
+    let trailing = advance_atan(false, 239, needed239, path, &mut state, limit, limit.is_none())?;
+    if trailing.paused {
         return Ok(Progress::Paused);
     }
 
-    let atan5 = atan_value(5, one, &state.atan5)?;
-    let atan239 = atan_value(239, one, &state.atan239)?;
-    Ok(Progress::Finished((atan5 * 4u32 - atan239) * 4u32))
+    let value = {
+        let one = BigUint::from(10u32).pow(scale);
+        let atan5 = atan_value(5, &one, &state.atan5)?;
+        let atan239 = atan_value(239, &one, &state.atan239)?;
+        (atan5 * 4u32 - atan239) * 4u32
+    };
+    let pending = if limit.is_none() && (leading.dirty || trailing.dirty) {
+        Saved::Split(state)
+    } else {
+        Saved::Ready
+    };
+    Ok(Progress::Finished((value, pending)))
+}
+
+struct Advance {
+    paused: bool,
+    /// In-memory series is ahead of the file. The caller writes it with the digits.
+    dirty: bool,
 }
 
 /// Extend one arctangent series. `leading` selects `atan(1/5)`.
@@ -422,9 +484,11 @@ fn advance_atan(
     path: &Path,
     file: &mut BinarySplitFile,
     limit: &mut Option<u32>,
-) -> Result<bool, String> {
+    defer_final: bool,
+) -> Result<Advance, String> {
     let x_int = BigUint::from(x);
     let y = &x_int * &x_int;
+    let mut dirty = false;
     while series(file, leading).terms_done < needed {
         let start = series(file, leading).terms_done;
         let end = checkpoint::next_doubling(u64::from(start), u64::from(needed)) as u32;
@@ -435,11 +499,22 @@ fn advance_atan(
         series.q = merged.q;
         series.t = merged.t;
         series.terms_done = end;
-        if save(path, file, limit)? {
-            return Ok(true);
+        dirty = true;
+        let write = series.terms_done < needed || !defer_final;
+        if write && save(path, file, limit)? {
+            return Ok(Advance {
+                paused: true,
+                dirty: false,
+            });
+        }
+        if write {
+            dirty = false;
         }
     }
-    Ok(false)
+    Ok(Advance {
+        paused: false,
+        dirty,
+    })
 }
 
 fn series(file: &BinarySplitFile, leading: bool) -> &AtanSeriesFile {
@@ -511,22 +586,24 @@ struct MachinFile {
 }
 
 fn machin(
-    one: &BigUint,
     scale: u32,
     path: &Path,
     limit: &mut Option<u32>,
-) -> Result<Progress<BigUint>, String> {
+) -> Result<Progress<(BigUint, Saved)>, String> {
     let mut state = match checkpoint::load_json::<MachinFile>(path)? {
-        None => MachinFile {
-            version: checkpoint::VERSION,
-            tool: "pi".to_string(),
-            algo: "machin".to_string(),
-            digits: None,
-            text: None,
-            scale,
-            atan5: taylor_start(5, one),
-            atan239: taylor_start(239, one),
-        },
+        None => {
+            let one = BigUint::from(10u32).pow(scale);
+            MachinFile {
+                version: checkpoint::VERSION,
+                tool: "pi".to_string(),
+                algo: "machin".to_string(),
+                digits: None,
+                text: None,
+                scale,
+                atan5: taylor_start(5, &one),
+                atan239: taylor_start(239, &one),
+            }
+        }
         Some(file) => {
             checkpoint::require_header(path, file.version, &file.tool, &file.algo, "pi", "machin")?;
             if file.scale != scale {
@@ -536,15 +613,23 @@ fn machin(
         }
     };
 
-    if advance_taylor(true, 5, path, &mut state, limit)? {
+    let defer_leading = limit.is_none() && state.atan239.done;
+    let leading = advance_taylor(true, 5, path, &mut state, limit, defer_leading)?;
+    if leading.paused {
         return Ok(Progress::Paused);
     }
-    if advance_taylor(false, 239, path, &mut state, limit)? {
+    let trailing = advance_taylor(false, 239, path, &mut state, limit, limit.is_none())?;
+    if trailing.paused {
         return Ok(Progress::Paused);
     }
 
     let pi = ((&state.atan5.total * 4u32) - &state.atan239.total) * 4u32;
-    Ok(Progress::Finished(pi))
+    let pending = if limit.is_none() && (leading.dirty || trailing.dirty) {
+        Saved::Machin(state)
+    } else {
+        Saved::Ready
+    };
+    Ok(Progress::Finished((pi, pending)))
 }
 
 fn taylor_start(x: u32, one: &BigUint) -> TaylorFile {
@@ -565,8 +650,10 @@ fn advance_taylor(
     path: &Path,
     file: &mut MachinFile,
     limit: &mut Option<u32>,
-) -> Result<bool, String> {
+    defer_final: bool,
+) -> Result<Advance, String> {
     let x_squared = BigUint::from(x) * x;
+    let mut dirty = false;
     while !taylor(file, leading).done {
         let target = checkpoint::next_doubling(u64::from(taylor(file, leading).steps), u64::MAX);
         while u64::from(taylor(file, leading).steps) < target {
@@ -599,11 +686,22 @@ fn advance_taylor(
             }
             series.steps += 1;
         }
-        if save(path, file, limit)? {
-            return Ok(true);
+        dirty = true;
+        let write = !taylor(file, leading).done || !defer_final;
+        if write && save(path, file, limit)? {
+            return Ok(Advance {
+                paused: true,
+                dirty: false,
+            });
+        }
+        if write {
+            dirty = false;
         }
     }
-    Ok(false)
+    Ok(Advance {
+        paused: false,
+        dirty,
+    })
 }
 
 fn taylor(file: &MachinFile, leading: bool) -> &TaylorFile {
@@ -652,6 +750,9 @@ mod tests {
             let path = scratch("fresh");
             let text = format_pi_resumable(25, algo, &path).unwrap();
             assert_eq!(text, format_pi_with_algo(25, algo).unwrap(), "{algo:?}");
+            let raw = std::fs::read_to_string(&path).unwrap();
+            assert!(raw.contains("\"digits\": 25"), "{algo:?}");
+            assert!(raw.contains(&format!("\"text\": \"{text}\"")), "{algo:?}");
         }
     }
 
@@ -680,12 +781,14 @@ mod tests {
                 format_pi_with_algo(30, algo).unwrap(),
                 "{algo:?} extend"
             );
+            let before = std::fs::read(&path).unwrap();
             let shrunk = format_pi_resumable(8, algo, &path).unwrap();
             assert_eq!(
                 shrunk,
                 format_pi_with_algo(8, algo).unwrap(),
                 "{algo:?} shrink"
             );
+            assert_eq!(std::fs::read(&path).unwrap(), before, "{algo:?}");
         }
     }
 
@@ -695,6 +798,9 @@ mod tests {
             let path = scratch("pause");
             pause(20, algo, &path, 1);
             assert!(path.is_file(), "{algo:?} wrote no checkpoint");
+            let partial = std::fs::read_to_string(&path).unwrap();
+            assert!(!partial.contains("\"digits\""), "{algo:?} {partial}");
+            assert!(!partial.contains("\"text\""), "{algo:?}");
             let text = format_pi_resumable(20, algo, &path).unwrap();
             assert_eq!(text, format_pi_with_algo(20, algo).unwrap(), "{algo:?}");
         }

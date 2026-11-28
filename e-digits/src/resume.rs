@@ -58,26 +58,82 @@ fn run(
     {
         return Ok(Progress::Finished(text));
     }
-    let one = BigUint::from(10u32).pow(scale);
-    let scaled = match algo {
-        EAlgo::Taylor => match taylor(&one, scale, path, &name, &mut limit)? {
+    let (value, pending) = match algo {
+        EAlgo::Taylor => match taylor(scale, path, &name, &mut limit)? {
             Progress::Paused => return Ok(Progress::Paused),
             Progress::Finished(value) => value,
         },
-        EAlgo::BinarySplit => match factorial(&one, scale, path, &name, &mut limit)? {
+        EAlgo::BinarySplit => match factorial(scale, path, &name, &mut limit)? {
             Progress::Paused => return Ok(Progress::Paused),
             Progress::Finished(value) => value,
         },
-        EAlgo::Cf => match continued(&one, scale, path, &name, &mut limit)? {
+        EAlgo::Cf => match continued(scale, path, &name, &mut limit)? {
             Progress::Paused => return Ok(Progress::Paused),
             Progress::Finished(value) => value,
         },
     };
-    let text = format_scaled_e(scaled, digits).map_err(str::to_string)?;
+    let text = format_scaled_e(value, digits).map_err(str::to_string)?;
     if limit.is_none() {
-        checkpoint::store_output(path, digits, &text)?;
+        match algo {
+            EAlgo::Taylor => {
+                checkpoint::commit_output(path, digits, &text, pending.taylor, stamp_taylor)?;
+            }
+            EAlgo::BinarySplit => {
+                checkpoint::commit_output(path, digits, &text, pending.factorial, stamp_factorial)?;
+            }
+            EAlgo::Cf => {
+                checkpoint::commit_output(path, digits, &text, pending.cf, stamp_cf)?;
+            }
+        }
     }
     Ok(Progress::Finished(text))
+}
+
+struct Pending {
+    taylor: Option<TaylorFile>,
+    factorial: Option<FactorialFile>,
+    cf: Option<CfFile>,
+}
+
+impl Pending {
+    fn taylor(state: Option<TaylorFile>) -> Self {
+        Self {
+            taylor: state,
+            factorial: None,
+            cf: None,
+        }
+    }
+
+    fn factorial(state: Option<FactorialFile>) -> Self {
+        Self {
+            taylor: None,
+            factorial: state,
+            cf: None,
+        }
+    }
+
+    fn cf(state: Option<CfFile>) -> Self {
+        Self {
+            taylor: None,
+            factorial: None,
+            cf: state,
+        }
+    }
+}
+
+fn stamp_taylor(state: &mut TaylorFile, digits: u32, text: &str) {
+    state.digits = Some(digits);
+    state.text = Some(text.to_string());
+}
+
+fn stamp_factorial(state: &mut FactorialFile, digits: u32, text: &str) {
+    state.digits = Some(digits);
+    state.text = Some(text.to_string());
+}
+
+fn stamp_cf(state: &mut CfFile, digits: u32, text: &str) {
+    state.digits = Some(digits);
+    state.text = Some(text.to_string());
 }
 
 fn save<T: Serialize>(path: &Path, value: &T, limit: &mut Option<u32>) -> Result<bool, String> {
@@ -102,12 +158,11 @@ struct FactorialFile {
 }
 
 fn factorial(
-    one: &BigUint,
     scale: u32,
     path: &Path,
     algo: &str,
     limit: &mut Option<u32>,
-) -> Result<Progress<BigUint>, String> {
+) -> Result<Progress<(BigUint, Pending)>, String> {
     let needed = term_count(scale);
     let mut state = match checkpoint::load_json::<FactorialFile>(path)? {
         None => FactorialFile {
@@ -126,18 +181,28 @@ fn factorial(
         }
     };
 
+    let mut dirty = false;
     while state.terms_done < needed {
         let end = checkpoint::next_doubling(u64::from(state.terms_done), u64::from(needed)) as u32;
         let block = split_factorial(state.terms_done, end);
         state.t = state.t * &block.q + block.t;
         state.q *= block.q;
         state.terms_done = end;
-        if save(path, &state, limit)? {
+        dirty = true;
+        if (state.terms_done < needed || limit.is_some()) && save(path, &state, limit)? {
             return Ok(Progress::Paused);
+        }
+        if state.terms_done < needed || limit.is_some() {
+            dirty = false;
         }
     }
 
-    Ok(Progress::Finished((&state.t * one) / state.q))
+    let value = {
+        let one = BigUint::from(10u32).pow(scale);
+        (&state.t * one) / &state.q
+    };
+    let pending = (limit.is_none() && dirty).then_some(state);
+    Ok(Progress::Finished((value, Pending::factorial(pending))))
 }
 
 #[derive(Serialize, Deserialize)]
@@ -161,26 +226,28 @@ struct TaylorFile {
 }
 
 fn taylor(
-    one: &BigUint,
     scale: u32,
     path: &Path,
     algo: &str,
     limit: &mut Option<u32>,
-) -> Result<Progress<BigUint>, String> {
+) -> Result<Progress<(BigUint, Pending)>, String> {
     let mut state = match checkpoint::load_json::<TaylorFile>(path)? {
-        None => TaylorFile {
-            version: checkpoint::VERSION,
-            tool: "e".to_string(),
-            algo: algo.to_string(),
-            digits: None,
-            text: None,
-            scale,
-            term: one.clone(),
-            total: one.clone(),
-            k: 1,
-            steps: 0,
-            done: false,
-        },
+        None => {
+            let one = BigUint::from(10u32).pow(scale);
+            TaylorFile {
+                version: checkpoint::VERSION,
+                tool: "e".to_string(),
+                algo: algo.to_string(),
+                digits: None,
+                text: None,
+                scale,
+                term: one.clone(),
+                total: one,
+                k: 1,
+                steps: 0,
+                done: false,
+            }
+        }
         Some(file) => {
             checkpoint::require_header(path, file.version, &file.tool, &file.algo, "e", algo)?;
             if file.scale != scale {
@@ -190,6 +257,7 @@ fn taylor(
         }
     };
 
+    let mut dirty = false;
     while !state.done {
         let target = checkpoint::next_doubling(u64::from(state.steps), u64::MAX);
         while u64::from(state.steps) < target {
@@ -209,12 +277,21 @@ fn taylor(
             }
             state.steps += 1;
         }
-        if save(path, &state, limit)? {
+        dirty = true;
+        if (!state.done || limit.is_some()) && save(path, &state, limit)? {
             return Ok(Progress::Paused);
+        }
+        if !state.done || limit.is_some() {
+            dirty = false;
         }
     }
 
-    Ok(Progress::Finished(state.total))
+    if limit.is_none() && dirty {
+        let value = state.total.clone();
+        Ok(Progress::Finished((value, Pending::taylor(Some(state)))))
+    } else {
+        Ok(Progress::Finished((state.total, Pending::taylor(None))))
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -239,12 +316,11 @@ struct CfFile {
 }
 
 fn continued(
-    one: &BigUint,
     scale: u32,
     path: &Path,
     algo: &str,
     limit: &mut Option<u32>,
-) -> Result<Progress<BigUint>, String> {
+) -> Result<Progress<(BigUint, Pending)>, String> {
     let needed_bits = convergent_bits(scale);
     let mut terms_done;
     let mut mat;
@@ -270,6 +346,7 @@ fn continued(
         }
     }
 
+    let mut dirty = false;
     loop {
         if terms_done > 0 && mat.q.bits() >= needed_bits {
             break;
@@ -279,8 +356,12 @@ fn continued(
                 apply_quotient(&mut mat, partial_quotient(terms_done));
                 terms_done = terms_done.saturating_add(1);
             }
-            if save(path, &cf_file(algo, terms_done, &mat), limit)? {
+            dirty = true;
+            if limit.is_some() && save(path, &cf_file(algo, terms_done, &mat), limit)? {
                 return Ok(Progress::Paused);
+            }
+            if limit.is_some() {
+                dirty = false;
             }
             break;
         }
@@ -288,12 +369,25 @@ fn continued(
         let right = split_e_cf(terms_done, end);
         mat = mul_cf(mat, right);
         terms_done = end;
-        if save(path, &cf_file(algo, terms_done, &mat), limit)? {
+        dirty = true;
+        let done = terms_done > 0 && mat.q.bits() >= needed_bits;
+        if (!done || limit.is_some()) && save(path, &cf_file(algo, terms_done, &mat), limit)? {
             return Ok(Progress::Paused);
+        }
+        if !done || limit.is_some() {
+            dirty = false;
+        }
+        if done {
+            break;
         }
     }
 
-    Ok(Progress::Finished((&mat.p * one) / mat.q))
+    let value = {
+        let one = BigUint::from(10u32).pow(scale);
+        (&mat.p * one) / &mat.q
+    };
+    let pending = (limit.is_none() && dirty).then(|| cf_file(algo, terms_done, &mat));
+    Ok(Progress::Finished((value, Pending::cf(pending))))
 }
 
 fn cf_file(algo: &str, terms_done: u32, mat: &CfMat) -> CfFile {
@@ -353,6 +447,9 @@ mod tests {
             let path = scratch("fresh");
             let text = format_e_resumable(25, algo, &path).unwrap();
             assert_eq!(text, format_e_with_algo(25, algo).unwrap(), "{algo:?}");
+            let raw = std::fs::read_to_string(&path).unwrap();
+            assert!(raw.contains("\"digits\": 25"), "{algo:?}");
+            assert!(raw.contains(&format!("\"text\": \"{text}\"")), "{algo:?}");
         }
     }
 
@@ -363,8 +460,10 @@ mod tests {
             format_e_resumable(12, algo, &path).unwrap();
             let extended = format_e_resumable(30, algo, &path).unwrap();
             assert_eq!(extended, format_e_with_algo(30, algo).unwrap(), "{algo:?}");
+            let before = std::fs::read(&path).unwrap();
             let shrunk = format_e_resumable(8, algo, &path).unwrap();
             assert_eq!(shrunk, format_e_with_algo(8, algo).unwrap(), "{algo:?}");
+            assert_eq!(std::fs::read(&path).unwrap(), before, "{algo:?}");
         }
     }
 
@@ -374,6 +473,9 @@ mod tests {
             let path = scratch("pause");
             pause(20, algo, &path, 1);
             assert!(path.is_file(), "{algo:?}");
+            let partial = std::fs::read_to_string(&path).unwrap();
+            assert!(!partial.contains("\"digits\""), "{algo:?} {partial}");
+            assert!(!partial.contains("\"text\""), "{algo:?}");
             let text = format_e_resumable(20, algo, &path).unwrap();
             assert_eq!(text, format_e_with_algo(20, algo).unwrap(), "{algo:?}");
         }
@@ -389,5 +491,28 @@ mod tests {
             assert!(err.contains("saved at 8 digits"), "digits {digits}: {err}");
             assert_eq!(std::fs::read(&path).unwrap(), before);
         }
+    }
+
+    #[test]
+    fn rejects_a_foreign_or_unknown_checkpoint() {
+        let path = scratch("foreign");
+        std::fs::write(
+            &path,
+            "{\n  \"version\": 1,\n  \"tool\": \"pi\",\n  \"algo\": \"binary-split\",\n  \"terms_done\": 1,\n  \"q\": \"0x1\",\n  \"t\": \"0x1\"\n}\n",
+        )
+        .unwrap();
+        let before = std::fs::read(&path).unwrap();
+        let err = format_e_resumable(10, EAlgo::BinarySplit, &path).unwrap_err();
+        assert!(err.contains("this run is e binary-split"), "{err}");
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+
+        std::fs::write(
+            &path,
+            "{\n  \"version\": 1,\n  \"tool\": \"e\",\n  \"algo\": \"binary-split\",\n  \"terms_done\": 1,\n  \"q\": \"0x1\",\n  \"t\": \"0x1\",\n  \"extra\": true\n}\n",
+        )
+        .unwrap();
+        let before = std::fs::read(&path).unwrap();
+        assert!(format_e_resumable(10, EAlgo::BinarySplit, &path).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), before);
     }
 }
