@@ -25,8 +25,40 @@ mod resume;
 
 pub use resume::format_e_resumable;
 
+use std::path::PathBuf;
+
 use num_bigint::BigUint;
 use num_traits::{Euclid, Zero};
+
+/// Failure while computing digits or reading a checkpoint.
+#[derive(Debug, thiserror::Error)]
+pub enum Error {
+    /// `digits` was `0` or greater than [`MAX_DIGITS`].
+    #[error("digit count must be from 1 to 1000000000")]
+    InvalidDigits,
+    /// Rounding did not produce `digits` significant digits.
+    #[error("internal error: Euler's number rounding produced an unexpected length")]
+    Rounding,
+    /// A resumable run stopped without a caller-supplied write budget.
+    #[error("internal error: checkpoint paused without a write limit")]
+    PausedWithoutLimit,
+    /// Taylor was saved at a different digit count.
+    #[error("{algo} checkpoint {path} was saved at {saved_digits} digits; this algorithm cannot continue to a different digit count")]
+    ScaleLocked {
+        /// Algorithm name stored in the message.
+        algo: String,
+        /// Checkpoint path.
+        path: PathBuf,
+        /// Digit count implied by the saved scale.
+        saved_digits: u32,
+    },
+    /// A saved Taylor series had a zero divisor.
+    #[error("checkpoint Taylor index is zero")]
+    TaylorIndex,
+    /// Checkpoint I/O or parsing failed.
+    #[error(transparent)]
+    Checkpoint(#[from] checkpoint::Error),
+}
 
 /// Largest digit count the CLI and library will compute.
 pub const MAX_DIGITS: u32 = 1_000_000_000;
@@ -65,7 +97,18 @@ impl std::fmt::Display for EAlgo {
 /// decimal point after the leading `2`. The last digit is rounded half up.
 ///
 /// Uses [`EAlgo::default`].
-pub fn format_e(digits: u32) -> Result<String, &'static str> {
+///
+/// # Examples
+///
+/// ```
+/// assert_eq!(e_digits::format_e(2).unwrap(), "2.7");
+/// ```
+///
+/// # Errors
+///
+/// Returns [`Error::InvalidDigits`] when `digits` is `0` or greater than [`MAX_DIGITS`].
+/// Returns [`Error::Rounding`] when the scaled integer does not have `digits` digits.
+pub fn format_e(digits: u32) -> Result<String, Error> {
     format_e_with_algo(digits, EAlgo::default())
 }
 
@@ -74,7 +117,12 @@ pub fn format_e(digits: u32) -> Result<String, &'static str> {
 /// Output matches [`format_e`]: one digit is `3`, because 2.718… rounds half
 /// up. Larger counts include a decimal point after the leading `2`. The last
 /// digit is rounded half up.
-pub fn format_e_with_algo(digits: u32, algo: EAlgo) -> Result<String, &'static str> {
+///
+/// # Errors
+///
+/// Returns [`Error::InvalidDigits`] when `digits` is `0` or greater than [`MAX_DIGITS`].
+/// Returns [`Error::Rounding`] when the scaled integer does not have `digits` digits.
+pub fn format_e_with_algo(digits: u32, algo: EAlgo) -> Result<String, Error> {
     let scale = scale_for_digits(digits)?;
     let e_scaled = match algo {
         EAlgo::Taylor => e_taylor(BigUint::from(10u32).pow(scale)),
@@ -84,14 +132,14 @@ pub fn format_e_with_algo(digits: u32, algo: EAlgo) -> Result<String, &'static s
     format_scaled_e(e_scaled, digits)
 }
 
-fn scale_for_digits(digits: u32) -> Result<u32, &'static str> {
+fn scale_for_digits(digits: u32) -> Result<u32, Error> {
     if !(1..=MAX_DIGITS).contains(&digits) {
-        return Err("digit count must be from 1 to 1000000000");
+        return Err(Error::InvalidDigits);
     }
     Ok(digits - 1 + GUARD_DIGITS)
 }
 
-fn format_scaled_e(e_scaled: BigUint, digits: u32) -> Result<String, &'static str> {
+fn format_scaled_e(e_scaled: BigUint, digits: u32) -> Result<String, Error> {
     let guard = BigUint::from(GUARD_SCALE);
     let half = BigUint::from(GUARD_SCALE / 2);
     let (mut kept, remainder) = e_scaled.div_rem_euclid(&guard);
@@ -101,7 +149,7 @@ fn format_scaled_e(e_scaled: BigUint, digits: u32) -> Result<String, &'static st
 
     let mut text = kept.to_string();
     if text.len() != digits as usize {
-        return Err("internal error: Euler's number rounding produced an unexpected length");
+        return Err(Error::Rounding);
     }
 
     if digits != 1 {
@@ -342,11 +390,17 @@ mod tests {
 
     #[test]
     fn rejects_out_of_range() {
-        assert!(format_e(0).is_err());
-        assert!(format_e(MAX_DIGITS + 1).is_err());
+        let message = "digit count must be from 1 to 1000000000";
+        assert_eq!(format_e(0).unwrap_err().to_string(), message);
+        assert_eq!(format_e(MAX_DIGITS + 1).unwrap_err().to_string(), message);
         for algo in [EAlgo::Taylor, EAlgo::BinarySplit, EAlgo::Cf] {
-            assert!(format_e_with_algo(0, algo).is_err());
-            assert!(format_e_with_algo(MAX_DIGITS + 1, algo).is_err());
+            assert_eq!(format_e_with_algo(0, algo).unwrap_err().to_string(), message);
+            assert_eq!(
+                format_e_with_algo(MAX_DIGITS + 1, algo)
+                    .unwrap_err()
+                    .to_string(),
+                message
+            );
         }
     }
 

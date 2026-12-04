@@ -1,3 +1,6 @@
 [workspace]
 resolver = "3"
 members = ["checkpoint", "pi-digits", "golden-digits", "sqrt2-digits", "sqrt3-digits", "cbrt2-digits", "e-digits"]
+
+[workspace.lints.clippy]
+all = "deny"

@@ -31,6 +31,119 @@ use num_traits::Num;
 use serde::de::Error as _;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
+/// Failure while reading, writing, or interpreting a checkpoint.
+#[derive(Debug, thiserror::Error)]
+pub enum Error {
+    /// The temporary file could not be created.
+    #[error("could not create checkpoint {path}: {source}")]
+    Create {
+        /// Temporary path.
+        path: PathBuf,
+        /// OS error.
+        #[source]
+        source: std::io::Error,
+    },
+    /// A write or sync of the temporary file failed.
+    #[error("could not write checkpoint {path}: {source}")]
+    Write {
+        /// Temporary path.
+        path: PathBuf,
+        /// OS error.
+        #[source]
+        source: std::io::Error,
+    },
+    /// Replacing the checkpoint with the temporary file failed.
+    #[error("could not replace checkpoint {path}: {source}")]
+    Replace {
+        /// Checkpoint path.
+        path: PathBuf,
+        /// OS error.
+        #[source]
+        source: std::io::Error,
+    },
+    /// Opening or reading the checkpoint failed.
+    #[error("could not read checkpoint {path}: {source}")]
+    Read {
+        /// Checkpoint path.
+        path: PathBuf,
+        /// OS error.
+        #[source]
+        source: std::io::Error,
+    },
+    /// JSON serialization or deserialization failed.
+    ///
+    /// `action` is `read` or `write`, matching the sentence already used for that path.
+    #[error("could not {action} checkpoint {path}: {source}")]
+    Json {
+        /// `read` or `write`.
+        action: &'static str,
+        /// Path named in the message. Writes name the temporary file.
+        path: PathBuf,
+        /// Serde error.
+        #[source]
+        source: serde_json::Error,
+    },
+    /// The hand-rolled reader rejected the document.
+    #[error("could not read checkpoint {path}: {message}")]
+    Parse {
+        /// Checkpoint path.
+        path: PathBuf,
+        /// What the reader expected.
+        message: &'static str,
+    },
+    /// A checkpoint byte string was not usable, with no further detail.
+    #[error("could not read checkpoint {path}")]
+    Unreadable {
+        /// Checkpoint path.
+        path: PathBuf,
+    },
+    /// `version`, `tool`, or `algo` was absent.
+    #[error("checkpoint {path} is missing version, tool, or algo")]
+    MissingHeader {
+        /// Checkpoint path.
+        path: PathBuf,
+    },
+    /// A requested integer field was absent.
+    #[error("checkpoint {path} is missing a requested integer field")]
+    MissingField {
+        /// Checkpoint path.
+        path: PathBuf,
+    },
+    /// The file was written by a different schema version.
+    #[error("checkpoint {path} has version {version}; this program reads version {supported}")]
+    Version {
+        /// Checkpoint path.
+        path: PathBuf,
+        /// Version stored in the file.
+        version: u32,
+        /// Version this program reads.
+        supported: u32,
+    },
+    /// The file was written for a different tool or algorithm.
+    #[error("checkpoint {path} is for {tool} {algo}; this run is {expected_tool} {expected_algo}")]
+    Header {
+        /// Checkpoint path.
+        path: PathBuf,
+        /// `tool` stored in the file.
+        tool: String,
+        /// `algo` stored in the file.
+        algo: String,
+        /// Tool this run expects.
+        expected_tool: String,
+        /// Algorithm this run expects.
+        expected_algo: String,
+    },
+    /// Rounding a fixed-point value did not produce the requested width.
+    #[error("internal error: rounding produced an unexpected length")]
+    Rounding,
+    /// A decimal integer contained no digits or a non-digit.
+    #[error("invalid decimal integer")]
+    InvalidDecimal,
+    /// A hexadecimal integer was empty or contained a non-hex digit.
+    #[error("invalid hexadecimal integer")]
+    InvalidHex,
+}
+
 /// Checkpoint schema version written by this crate.
 pub const VERSION: u32 = 1;
 
@@ -68,48 +181,56 @@ pub fn note_write(limit: &mut Option<u32>) -> bool {
 }
 
 /// Write `value` as pretty JSON, then tell the caller whether the write budget is spent.
+///
+/// # Errors
+///
+/// Returns [`Error`] when the checkpoint cannot be created, written, or replaced.
 pub fn store_and_count<T: Serialize + ?Sized>(
     path: &Path,
     value: &T,
     limit: &mut Option<u32>,
-) -> Result<bool, String> {
+) -> Result<bool, Error> {
     store_json(path, value)?;
     Ok(note_write(limit))
 }
 
 /// Atomically replace `path` with a pretty-printed JSON document.
-pub fn store_json<T: Serialize + ?Sized>(path: &Path, value: &T) -> Result<(), String> {
-    let tmp = temp_path(path);
-    let write_result = (|| {
-        let mut file = File::create(&tmp)
-            .map_err(|err| format!("could not create checkpoint {}: {err}", tmp.display()))?;
-        serde_json::to_writer_pretty(&mut file, value)
-            .map_err(|err| format!("could not write checkpoint {}: {err}", tmp.display()))?;
-        file.write_all(b"\n")
-            .map_err(|err| format!("could not write checkpoint {}: {err}", tmp.display()))?;
-        file.sync_all()
-            .map_err(|err| format!("could not write checkpoint {}: {err}", tmp.display()))?;
-        Ok(())
-    })();
-    if let Err(err) = write_result {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(err);
-    }
-    std::fs::rename(&tmp, path)
-        .map_err(|err| format!("could not replace checkpoint {}: {err}", path.display()))
+///
+/// # Errors
+///
+/// Returns [`Error`] when the temporary file cannot be created, written, or renamed
+/// into place, or when `value` cannot be serialized.
+pub fn store_json<T: Serialize + ?Sized>(path: &Path, value: &T) -> Result<(), Error> {
+    replace_file(path, |tmp, file| {
+        serde_json::to_writer_pretty(&mut *file, value).map_err(|source| Error::Json {
+            action: "write",
+            path: tmp.to_path_buf(),
+            source,
+        })?;
+        file.write_all(b"\n").map_err(|source| Error::Write {
+            path: tmp.to_path_buf(),
+            source,
+        })
+    })
 }
 
 /// Load a checkpoint. A missing file is `Ok(None)`. A temp file is never opened.
-pub fn load_json<T: for<'de> Deserialize<'de>>(path: &Path) -> Result<Option<T>, String> {
+///
+/// # Errors
+///
+/// Returns [`Error`] when the file exists but cannot be read or parsed.
+pub fn load_json<T: for<'de> Deserialize<'de>>(path: &Path) -> Result<Option<T>, Error> {
     match File::open(path) {
-        Ok(file) => serde_json::from_reader(file)
-            .map(Some)
-            .map_err(|err| format!("could not read checkpoint {}: {err}", path.display())),
+        Ok(file) => serde_json::from_reader(file).map(Some).map_err(|source| Error::Json {
+            action: "read",
+            path: path.to_path_buf(),
+            source,
+        }),
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(err) => Err(format!(
-            "could not read checkpoint {}: {err}",
-            path.display()
-        )),
+        Err(source) => Err(Error::Read {
+            path: path.to_path_buf(),
+            source,
+        }),
     }
 }
 
@@ -118,13 +239,18 @@ pub fn load_json<T: for<'de> Deserialize<'de>>(path: &Path) -> Result<Option<T>,
 /// When `allow_shorter` is set and the file holds more digits than `digits`,
 /// the saved expansion is rounded half up to `digits`. The series integers are
 /// not parsed.
+///
+/// # Errors
+///
+/// Returns [`Error`] when the file cannot be read, or when its header does not
+/// match `expected_tool` and `expected_algo`.
 pub fn cached_output(
     path: &Path,
     expected_tool: &str,
     expected_algo: &str,
     digits: u32,
     allow_shorter: bool,
-) -> Result<Option<String>, String> {
+) -> Result<Option<String>, Error> {
     let Some(saved) = read_saved_digits(path)? else {
         return Ok(None);
     };
@@ -210,20 +336,24 @@ pub struct CheckpointSummary {
 /// Read the checkpoint header, including `terms_done` when present.
 ///
 /// Large integer fields are skipped.
-pub fn read_summary(path: &Path) -> Result<Option<CheckpointSummary>, String> {
+///
+/// # Errors
+///
+/// Returns [`Error`] when the file exists but is not a readable checkpoint header.
+pub fn read_summary(path: &Path) -> Result<Option<CheckpointSummary>, Error> {
     read_saved_digits(path)
 }
 
 /// Read only the header and the saved digits. Large integer fields are skipped.
-fn read_saved_digits(path: &Path) -> Result<Option<CheckpointSummary>, String> {
+fn read_saved_digits(path: &Path) -> Result<Option<CheckpointSummary>, Error> {
     let bytes = match std::fs::read(path) {
         Ok(bytes) => bytes,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(err) => {
-            return Err(format!(
-                "could not read checkpoint {}: {err}",
-                path.display()
-            ));
+        Err(source) if source.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(source) => {
+            return Err(Error::Read {
+                path: path.to_path_buf(),
+                source,
+            });
         }
     };
     let mut cur = Cursor {
@@ -263,19 +393,13 @@ fn read_saved_digits(path: &Path) -> Result<Option<CheckpointSummary>, String> {
         match cur.peek() {
             Some(b',') => cur.i += 1,
             Some(b'}') => break,
-            _ => {
-                return Err(format!(
-                    "could not read checkpoint {}: expected ',' or '}}'",
-                    path.display()
-                ));
-            }
+            _ => return Err(cur.err("expected ',' or '}'")),
         }
     }
     let (Some(version), Some(tool), Some(algo)) = (version, tool, algo) else {
-        return Err(format!(
-            "checkpoint {} is missing version, tool, or algo",
-            path.display()
-        ));
+        return Err(Error::MissingHeader {
+            path: path.to_path_buf(),
+        });
     };
     Ok(Some(CheckpointSummary {
         version,
@@ -292,24 +416,29 @@ fn read_saved_digits(path: &Path) -> Result<Option<CheckpointSummary>, String> {
 ///
 /// `scaled` is an integer with `guard_digits` digits below the last displayed digit.
 /// The seed keeps those digits so a later Newton step can double the precision once.
+///
+/// # Errors
+///
+/// Returns [`Error::Rounding`] when `digits` or `guard_digits` is `0`, or when the
+/// rounded text does not have `digits` digits.
 pub fn display_and_seed(
     scaled: &BigUint,
     digits: u32,
     guard_digits: u32,
-) -> Result<(String, String), String> {
+) -> Result<(String, String), Error> {
     if guard_digits == 0 || digits == 0 {
-        return Err("internal error: rounding produced an unexpected length".to_string());
+        return Err(Error::Rounding);
     }
     let guard = BigUint::from(10u32).pow(guard_digits);
     let half = &guard / 2u32;
     let (kept, remainder) = scaled.div_rem(&guard);
     let kept_text = kept.to_string();
     if kept_text.len() != digits as usize {
-        return Err("internal error: rounding produced an unexpected length".to_string());
+        return Err(Error::Rounding);
     }
     let rem_text = remainder.to_string();
     if rem_text.len() > guard_digits as usize {
-        return Err("internal error: rounding produced an unexpected length".to_string());
+        return Err(Error::Rounding);
     }
     let mut seed = String::with_capacity(digits as usize + guard_digits as usize);
     seed.push_str(&kept_text);
@@ -332,11 +461,10 @@ pub fn display_and_seed(
             }
         }
         if carry {
-            return Err("internal error: rounding produced an unexpected length".to_string());
+            return Err(Error::Rounding);
         }
     }
-    let mut text = String::from_utf8(chars)
-        .map_err(|_| "internal error: rounding produced an unexpected length".to_string())?;
+    let mut text = String::from_utf8(chars).map_err(|_| Error::Rounding)?;
     if digits != 1 {
         text.insert(1, '.');
     }
@@ -354,19 +482,24 @@ pub struct DecimalFields {
 /// Parse selected decimal-string fields, skipping every other value.
 ///
 /// A missing file is `Ok(None)`. A missing key is an error.
+///
+/// # Errors
+///
+/// Returns [`Error`] when the file cannot be read, a requested key is missing, or a
+/// selected integer cannot be parsed.
 pub fn load_decimals(
     path: &Path,
     uint_keys: &[&str],
     int_keys: &[&str],
-) -> Result<Option<DecimalFields>, String> {
+) -> Result<Option<DecimalFields>, Error> {
     let bytes = match std::fs::read(path) {
         Ok(bytes) => bytes,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(err) => {
-            return Err(format!(
-                "could not read checkpoint {}: {err}",
-                path.display()
-            ));
+        Err(source) if source.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(source) => {
+            return Err(Error::Read {
+                path: path.to_path_buf(),
+                source,
+            });
         }
     };
     let mut wanted = Vec::with_capacity(uint_keys.len() + int_keys.len());
@@ -413,10 +546,9 @@ pub fn load_decimals(
         }
     }
     if wanted.iter().any(|item| item.range.is_none()) {
-        return Err(format!(
-            "checkpoint {} is missing a requested integer field",
-            path.display()
-        ));
+        return Err(Error::MissingField {
+            path: path.to_path_buf(),
+        });
     }
 
     let mut parsed: Vec<BigInt> = Vec::with_capacity(wanted.len());
@@ -424,11 +556,14 @@ pub fn load_decimals(
     std::thread::scope(|scope| {
         let mut jobs = Vec::with_capacity(wanted.len());
         for item in &wanted {
-            let (start, end) = item.range.unwrap();
+            let (start, end) = item
+                .range
+                .expect("missing keys were rejected before parsing");
             let signed = item.signed;
             jobs.push(scope.spawn(move || {
-                let text = std::str::from_utf8(&bytes[start..end])
-                    .map_err(|_| format!("could not read checkpoint {}", path.display()))?;
+                let text = std::str::from_utf8(&bytes[start..end]).map_err(|_| Error::Unreadable {
+                    path: path.to_path_buf(),
+                })?;
                 if signed {
                     parse_int_stored(text)
                 } else {
@@ -437,12 +572,11 @@ pub fn load_decimals(
             }));
         }
         for job in jobs {
-            parsed.push(
-                job.join()
-                    .map_err(|_| format!("could not read checkpoint {}", path.display()))??,
-            );
+            parsed.push(job.join().map_err(|_| Error::Unreadable {
+                path: path.to_path_buf(),
+            })??);
         }
-        Ok::<(), String>(())
+        Ok::<(), Error>(())
     })?;
 
     let mut uints = Vec::with_capacity(uint_keys.len());
@@ -454,7 +588,9 @@ pub fn load_decimals(
             uints.push(
                 value
                     .to_biguint()
-                    .ok_or_else(|| format!("could not read checkpoint {}", path.display()))?,
+                    .ok_or_else(|| Error::Unreadable {
+                        path: path.to_path_buf(),
+                    })?,
             );
         }
     }
@@ -474,11 +610,11 @@ struct Cursor<'a> {
 }
 
 impl Cursor<'_> {
-    fn err(&self, message: &str) -> String {
-        format!(
-            "could not read checkpoint {}: {message}",
-            self.path.display()
-        )
+    fn err(&self, message: &'static str) -> Error {
+        Error::Parse {
+            path: self.path.to_path_buf(),
+            message,
+        }
     }
 
     fn peek(&self) -> Option<u8> {
@@ -491,7 +627,7 @@ impl Cursor<'_> {
         }
     }
 
-    fn eat(&mut self, expected: u8) -> Result<(), String> {
+    fn eat(&mut self, expected: u8) -> Result<(), Error> {
         if self.peek() == Some(expected) {
             self.i += 1;
             Ok(())
@@ -500,13 +636,13 @@ impl Cursor<'_> {
         }
     }
 
-    fn value_bounds(&mut self) -> Result<(usize, usize), String> {
+    fn value_bounds(&mut self) -> Result<(usize, usize), Error> {
         let start = self.i;
         self.skip_value()?;
         Ok((start, self.i))
     }
 
-    fn quoted_range(&mut self) -> Result<(usize, usize), String> {
+    fn quoted_range(&mut self) -> Result<(usize, usize), Error> {
         self.eat(b'"')?;
         let start = self.i;
         while let Some(byte) = self.peek() {
@@ -523,7 +659,7 @@ impl Cursor<'_> {
         Err(self.err("unterminated string"))
     }
 
-    fn string(&mut self, keep: bool) -> Result<Option<String>, String> {
+    fn string(&mut self, keep: bool) -> Result<Option<String>, Error> {
         self.eat(b'"')?;
         let start = self.i;
         let mut escaped = false;
@@ -555,7 +691,7 @@ impl Cursor<'_> {
         Err(self.err("unterminated string"))
     }
 
-    fn unescape(&self, start: usize, end: usize) -> Result<String, String> {
+    fn unescape(&self, start: usize, end: usize) -> Result<String, Error> {
         let mut out = String::new();
         let mut i = start;
         while i < end {
@@ -581,7 +717,7 @@ impl Cursor<'_> {
         Ok(out)
     }
 
-    fn u32(&mut self) -> Result<u32, String> {
+    fn u32(&mut self) -> Result<u32, Error> {
         let start = self.i;
         while matches!(self.peek(), Some(b'0'..=b'9')) {
             self.i += 1;
@@ -595,7 +731,7 @@ impl Cursor<'_> {
             .map_err(|_| self.err("number is out of range"))
     }
 
-    fn skip_value(&mut self) -> Result<(), String> {
+    fn skip_value(&mut self) -> Result<(), Error> {
         match self.peek() {
             Some(b'"') => {
                 self.string(false)?;
@@ -617,7 +753,7 @@ impl Cursor<'_> {
         }
     }
 
-    fn skip_container(&mut self, open: u8, close: u8) -> Result<(), String> {
+    fn skip_container(&mut self, open: u8, close: u8) -> Result<(), Error> {
         self.eat(open)?;
         let mut depth = 1u32;
         let mut in_string = false;
@@ -650,7 +786,7 @@ impl Cursor<'_> {
         Err(self.err("unterminated JSON value"))
     }
 
-    fn eat_literal(&mut self, literal: &[u8]) -> Result<(), String> {
+    fn eat_literal(&mut self, literal: &[u8]) -> Result<(), Error> {
         if self.bytes[self.i..].starts_with(literal) {
             self.i += literal.len();
             Ok(())
@@ -664,15 +800,19 @@ impl Cursor<'_> {
 ///
 /// A result for fewer digits does not replace one for more digits. The series
 /// integers stay as they are on disk; this does not parse them.
-pub fn store_output(path: &Path, digits: u32, text: &str) -> Result<(), String> {
+///
+/// # Errors
+///
+/// Returns [`Error`] when the file cannot be read or replaced.
+pub fn store_output(path: &Path, digits: u32, text: &str) -> Result<(), Error> {
     let bytes = match std::fs::read(path) {
         Ok(bytes) => bytes,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Err(err) => {
-            return Err(format!(
-                "could not read checkpoint {}: {err}",
-                path.display()
-            ));
+        Err(source) if source.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(source) => {
+            return Err(Error::Read {
+                path: path.to_path_buf(),
+                source,
+            });
         }
     };
     let mut cur = Cursor {
@@ -700,11 +840,12 @@ pub fn store_output(path: &Path, digits: u32, text: &str) -> Result<(), String> 
         let (start, end) = cur.value_bounds()?;
         match key.as_str() {
             "digits" => {
-                let token = std::str::from_utf8(&bytes[start..end])
-                    .map_err(|_| format!("could not read checkpoint {}", path.display()))?;
+                let token = std::str::from_utf8(&bytes[start..end]).map_err(|_| Error::Unreadable {
+                    path: path.to_path_buf(),
+                })?;
                 if token.bytes().all(|byte| byte.is_ascii_digit()) {
-                    let prev: u32 = token.parse().map_err(|_| {
-                        format!("could not read checkpoint {}", path.display())
+                    let prev: u32 = token.parse().map_err(|_| Error::Unreadable {
+                        path: path.to_path_buf(),
                     })?;
                     if prev > digits {
                         return Ok(());
@@ -756,10 +897,9 @@ pub fn store_output(path: &Path, digits: u32, text: &str) -> Result<(), String> 
     let mut cursor = brace + 1;
     for (start, end, replacement) in reps {
         if start < cursor {
-            return Err(format!(
-                "could not read checkpoint {}",
-                path.display()
-            ));
+            return Err(Error::Unreadable {
+                path: path.to_path_buf(),
+            });
         }
         out.extend_from_slice(&bytes[cursor..start]);
         out.extend_from_slice(replacement.as_bytes());
@@ -795,23 +935,41 @@ fn json_string(text: &str) -> String {
     out
 }
 
-fn write_bytes(path: &Path, bytes: &[u8]) -> Result<(), String> {
+fn write_bytes(path: &Path, bytes: &[u8]) -> Result<(), Error> {
+    replace_file(path, |tmp, file| {
+        file.write_all(bytes).map_err(|source| Error::Write {
+            path: tmp.to_path_buf(),
+            source,
+        })
+    })
+}
+
+/// Write `path` by creating `path` + `.tmp`, syncing it, then renaming it into place.
+fn replace_file(
+    path: &Path,
+    write: impl FnOnce(&Path, &mut File) -> Result<(), Error>,
+) -> Result<(), Error> {
     let tmp = temp_path(path);
     let write_result = (|| {
-        let mut file = File::create(&tmp)
-            .map_err(|err| format!("could not create checkpoint {}: {err}", tmp.display()))?;
-        file.write_all(bytes)
-            .map_err(|err| format!("could not write checkpoint {}: {err}", tmp.display()))?;
-        file.sync_all()
-            .map_err(|err| format!("could not write checkpoint {}: {err}", tmp.display()))?;
+        let mut file = File::create(&tmp).map_err(|source| Error::Create {
+            path: tmp.clone(),
+            source,
+        })?;
+        write(&tmp, &mut file)?;
+        file.sync_all().map_err(|source| Error::Write {
+            path: tmp.clone(),
+            source,
+        })?;
         Ok(())
     })();
     if let Err(err) = write_result {
         let _ = std::fs::remove_file(&tmp);
         return Err(err);
     }
-    std::fs::rename(&tmp, path)
-        .map_err(|err| format!("could not replace checkpoint {}: {err}", path.display()))
+    std::fs::rename(&tmp, path).map_err(|source| Error::Replace {
+        path: path.to_path_buf(),
+        source,
+    })
 }
 
 /// Integer square root of `n` from a seed that is already correct to about `correct` digits.
@@ -866,6 +1024,11 @@ fn polish_isqrt(n: &BigUint, mut x: BigUint) -> Option<BigUint> {
 }
 
 /// Reject a checkpoint written for a different version, tool, or algorithm.
+///
+/// # Errors
+///
+/// Returns [`Error::Version`] or [`Error::Header`] when the stored header does not
+/// match this program.
 pub fn require_header(
     path: &Path,
     version: u32,
@@ -873,18 +1036,22 @@ pub fn require_header(
     algo: &str,
     expected_tool: &str,
     expected_algo: &str,
-) -> Result<(), String> {
+) -> Result<(), Error> {
     if version != VERSION {
-        return Err(format!(
-            "checkpoint {} has version {version}; this program reads version {VERSION}",
-            path.display()
-        ));
+        return Err(Error::Version {
+            path: path.to_path_buf(),
+            version,
+            supported: VERSION,
+        });
     }
     if tool != expected_tool || algo != expected_algo {
-        return Err(format!(
-            "checkpoint {} is for {tool} {algo}; this run is {expected_tool} {expected_algo}",
-            path.display()
-        ));
+        return Err(Error::Header {
+            path: path.to_path_buf(),
+            tool: tool.to_string(),
+            algo: algo.to_string(),
+            expected_tool: expected_tool.to_string(),
+            expected_algo: expected_algo.to_string(),
+        });
     }
     Ok(())
 }
@@ -981,11 +1148,16 @@ pub struct IsqrtResume<'a> {
 /// `lift` runs only when there is no write budget. It may turn a saved seed or
 /// a printed expansion into a root at `scale`. Intermediate scales are written
 /// without digits. A paused budget writes the current root and stops.
+///
+/// # Errors
+///
+/// Returns [`Error`] when the checkpoint cannot be read or written, or when its
+/// header does not match `job`.
 pub fn resume_isqrt(
     job: IsqrtResume<'_>,
     limit: &mut Option<u32>,
     lift: impl FnOnce(&CheckpointSummary) -> Option<BigUint>,
-) -> Result<Progress<SavedRoot>, String> {
+) -> Result<Progress<SavedRoot>, Error> {
     if limit.is_none()
         && let Some(saved) = read_summary(job.path)?
     {
@@ -1127,13 +1299,17 @@ fn square_radicand(coeff: u32, scale: u32) -> BigUint {
 ///
 /// `pending` is the state of a run that just finished and has not been written
 /// yet. `None` means that state is already stored, so only the output fields change.
+///
+/// # Errors
+///
+/// Returns [`Error`] when the checkpoint cannot be written.
 pub fn commit_output<T: Serialize>(
     path: &Path,
     digits: u32,
     text: &str,
     pending: Option<T>,
     stamp: impl FnOnce(&mut T, u32, &str),
-) -> Result<(), String> {
+) -> Result<(), Error> {
     match pending {
         Some(mut state) => {
             stamp(&mut state, digits, text);
@@ -1156,10 +1332,14 @@ fn temp_path(path: &Path) -> PathBuf {
 ///
 /// Multi-million-digit values are built by balanced products of 9-digit
 /// chunks. `BigUint`'s own decimal parser multiplies one chunk at a time.
-pub fn parse_uint_decimal(text: &str) -> Result<BigUint, String> {
+///
+/// # Errors
+///
+/// Returns [`Error::InvalidDecimal`] when `text` is empty or contains a non-digit.
+pub fn parse_uint_decimal(text: &str) -> Result<BigUint, Error> {
     let bytes = text.as_bytes();
     if bytes.is_empty() || bytes.iter().any(|byte| !byte.is_ascii_digit()) {
-        return Err("invalid decimal integer".to_string());
+        return Err(Error::InvalidDecimal);
     }
     if bytes.len() <= 19 {
         let mut value = 0u64;
@@ -1184,8 +1364,12 @@ pub fn parse_uint_decimal(text: &str) -> Result<BigUint, String> {
     while chunks.len() > 1 {
         let mut pairs = Vec::with_capacity(chunks.len() / 2);
         while chunks.len() >= 2 {
-            let low = chunks.pop().unwrap();
-            let high = chunks.pop().unwrap();
+            let low = chunks
+                .pop()
+                .expect("pair loop only runs when at least two chunks remain");
+            let high = chunks
+                .pop()
+                .expect("pair loop only runs when at least two chunks remain");
             pairs.push(high * &base + low);
         }
         pairs.reverse();
@@ -1215,7 +1399,11 @@ pub fn significant_integer(text: &str, digits: u32) -> Option<BigUint> {
 }
 
 /// Parse a decimal integer with an optional leading `-`.
-pub fn parse_int_decimal(text: &str) -> Result<BigInt, String> {
+///
+/// # Errors
+///
+/// Returns [`Error::InvalidDecimal`] when the digits are empty or contain a non-digit.
+pub fn parse_int_decimal(text: &str) -> Result<BigInt, Error> {
     let (negative, digits) = match text.strip_prefix('-') {
         Some(digits) => (true, digits),
         None => (false, text),
@@ -1229,19 +1417,27 @@ pub fn parse_int_decimal(text: &str) -> Result<BigInt, String> {
 }
 
 /// Read a stored integer. `0x` prefixes a hexadecimal value; otherwise it is decimal.
-pub fn parse_uint_stored(text: &str) -> Result<BigUint, String> {
+///
+/// # Errors
+///
+/// Returns [`Error::InvalidHex`] or [`Error::InvalidDecimal`] when `text` is not that integer.
+pub fn parse_uint_stored(text: &str) -> Result<BigUint, Error> {
     if let Some(hex) = text.strip_prefix("0x").or_else(|| text.strip_prefix("0X")) {
         if hex.is_empty() || !hex.bytes().all(|byte| byte.is_ascii_hexdigit()) {
-            return Err("invalid hexadecimal integer".to_string());
+            return Err(Error::InvalidHex);
         }
         return BigUint::from_str_radix(hex, 16)
-            .map_err(|_| "invalid hexadecimal integer".to_string());
+            .map_err(|_| Error::InvalidHex);
     }
     parse_uint_decimal(text)
 }
 
 /// Read a stored signed integer, with an optional leading `-`.
-pub fn parse_int_stored(text: &str) -> Result<BigInt, String> {
+///
+/// # Errors
+///
+/// Returns [`Error::InvalidHex`] or [`Error::InvalidDecimal`] when `text` is not that integer.
+pub fn parse_int_stored(text: &str) -> Result<BigInt, Error> {
     let (negative, digits) = match text.strip_prefix('-') {
         Some(digits) => (true, digits),
         None => (false, text),

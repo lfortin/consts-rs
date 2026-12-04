@@ -27,6 +27,23 @@ use num_bigint::BigUint;
 use num_integer::Integer;
 use num_traits::{ToPrimitive, Zero};
 
+/// Failure while computing digits or reading a checkpoint.
+#[derive(Debug, thiserror::Error)]
+pub enum Error {
+    /// `digits` was `0` or greater than [`MAX_DIGITS`].
+    #[error("digit count must be from 1 to 1000000000")]
+    InvalidDigits,
+    /// Rounding did not produce `digits` significant digits.
+    #[error("internal error: square root of 2 rounding produced an unexpected length")]
+    Rounding,
+    /// A resumable run stopped without a caller-supplied write budget.
+    #[error("internal error: checkpoint paused without a write limit")]
+    PausedWithoutLimit,
+    /// Checkpoint I/O or parsing failed.
+    #[error(transparent)]
+    Checkpoint(#[from] checkpoint::Error),
+}
+
 /// Largest digit count the CLI and library will compute.
 pub const MAX_DIGITS: u32 = 1_000_000_000;
 
@@ -37,19 +54,13 @@ const GUARD_DIGITS: u32 = 20;
 const GUARD_SCALE: u128 = 10_u128.pow(GUARD_DIGITS);
 
 /// Algorithm used to compute significant digits of √2.
-#[derive(Copy, Clone, Debug, PartialEq, Eq, clap::ValueEnum)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, clap::ValueEnum)]
 pub enum Sqrt2Algo {
     /// Newton-Raphson (Heron) iteration for √2.
+    #[default]
     Newton,
     /// Continued-fraction convergents of √2 = [1; 2, 2, 2, …].
     Cf,
-}
-
-#[allow(clippy::derivable_impls)]
-impl Default for Sqrt2Algo {
-    fn default() -> Self {
-        Self::Newton
-    }
 }
 
 impl std::fmt::Display for Sqrt2Algo {
@@ -67,7 +78,18 @@ impl std::fmt::Display for Sqrt2Algo {
 /// `1`. The last digit is rounded half up.
 ///
 /// Uses [`Sqrt2Algo::default`].
-pub fn format_sqrt2(digits: u32) -> Result<String, &'static str> {
+///
+/// # Examples
+///
+/// ```
+/// assert_eq!(sqrt2_digits::format_sqrt2(2).unwrap(), "1.4");
+/// ```
+///
+/// # Errors
+///
+/// Returns [`Error::InvalidDigits`] when `digits` is `0` or greater than [`MAX_DIGITS`].
+/// Returns [`Error::Rounding`] when the scaled integer does not have `digits` digits.
+pub fn format_sqrt2(digits: u32) -> Result<String, Error> {
     format_sqrt2_with_algo(digits, Sqrt2Algo::default())
 }
 
@@ -75,7 +97,12 @@ pub fn format_sqrt2(digits: u32) -> Result<String, &'static str> {
 ///
 /// Output matches [`format_sqrt2`]: one digit is `1`. Larger counts include a
 /// decimal point after the leading `1`. The last digit is rounded half up.
-pub fn format_sqrt2_with_algo(digits: u32, algo: Sqrt2Algo) -> Result<String, &'static str> {
+///
+/// # Errors
+///
+/// Returns [`Error::InvalidDigits`] when `digits` is `0` or greater than [`MAX_DIGITS`].
+/// Returns [`Error::Rounding`] when the scaled integer does not have `digits` digits.
+pub fn format_sqrt2_with_algo(digits: u32, algo: Sqrt2Algo) -> Result<String, Error> {
     let scale = scale_for_digits(digits)?;
     let sqrt2_scaled = match algo {
         Sqrt2Algo::Newton => sqrt2_newton(scale),
@@ -84,14 +111,14 @@ pub fn format_sqrt2_with_algo(digits: u32, algo: Sqrt2Algo) -> Result<String, &'
     format_scaled_sqrt2(sqrt2_scaled, digits)
 }
 
-fn scale_for_digits(digits: u32) -> Result<u32, &'static str> {
+fn scale_for_digits(digits: u32) -> Result<u32, Error> {
     if !(1..=MAX_DIGITS).contains(&digits) {
-        return Err("digit count must be from 1 to 1000000000");
+        return Err(Error::InvalidDigits);
     }
     Ok(digits - 1 + GUARD_DIGITS)
 }
 
-fn format_scaled_sqrt2(sqrt2_scaled: BigUint, digits: u32) -> Result<String, &'static str> {
+fn format_scaled_sqrt2(sqrt2_scaled: BigUint, digits: u32) -> Result<String, Error> {
     let guard = BigUint::from(GUARD_SCALE);
     let half = BigUint::from(GUARD_SCALE / 2);
     let (mut kept, remainder) = sqrt2_scaled.div_rem(&guard);
@@ -101,7 +128,7 @@ fn format_scaled_sqrt2(sqrt2_scaled: BigUint, digits: u32) -> Result<String, &'s
 
     let mut text = kept.to_string();
     if text.len() != digits as usize {
-        return Err("internal error: square root of 2 rounding produced an unexpected length");
+        return Err(Error::Rounding);
     }
 
     if digits != 1 {
@@ -236,11 +263,23 @@ mod tests {
 
     #[test]
     fn rejects_out_of_range() {
-        assert!(format_sqrt2(0).is_err());
-        assert!(format_sqrt2(MAX_DIGITS + 1).is_err());
+        let message = "digit count must be from 1 to 1000000000";
+        assert_eq!(format_sqrt2(0).unwrap_err().to_string(), message);
+        assert_eq!(
+            format_sqrt2(MAX_DIGITS + 1).unwrap_err().to_string(),
+            message
+        );
         for algo in [Sqrt2Algo::Newton, Sqrt2Algo::Cf] {
-            assert!(format_sqrt2_with_algo(0, algo).is_err());
-            assert!(format_sqrt2_with_algo(MAX_DIGITS + 1, algo).is_err());
+            assert_eq!(
+                format_sqrt2_with_algo(0, algo).unwrap_err().to_string(),
+                message
+            );
+            assert_eq!(
+                format_sqrt2_with_algo(MAX_DIGITS + 1, algo)
+                    .unwrap_err()
+                    .to_string(),
+                message
+            );
         }
     }
 

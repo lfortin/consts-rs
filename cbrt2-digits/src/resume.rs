@@ -22,20 +22,25 @@ use std::path::Path;
 
 use checkpoint::{Progress, RootFile};
 use num_bigint::BigUint;
-use serde::Serialize;
-
 use num_traits::Zero;
 
 use super::{
-    Cbrt2Algo, finish_icbrt, format_scaled_cbrt2, halley_step, newton_step, scale_for_digits,
+    Cbrt2Algo, Error, finish_icbrt, format_scaled_cbrt2, halley_step, newton_step,
+    scale_for_digits,
 };
 
 /// Format `digits` significant digits of ∛2, reading and writing a JSON checkpoint at `path`.
-pub fn format_cbrt2_resumable(digits: u32, algo: Cbrt2Algo, path: &Path) -> Result<String, String> {
+///
+/// # Errors
+///
+/// Returns [`Error::InvalidDigits`] when `digits` is out of range, [`Error::Rounding`]
+/// when the scaled integer has the wrong width, and [`Error::Checkpoint`] when the file
+/// cannot be read or written.
+pub fn format_cbrt2_resumable(digits: u32, algo: Cbrt2Algo, path: &Path) -> Result<String, Error> {
     match run(digits, algo, path, None)? {
         Progress::Finished(text) => Ok(text),
         Progress::Paused => {
-            Err("internal error: checkpoint paused without a write limit".to_string())
+            Err(Error::PausedWithoutLimit)
         }
     }
 }
@@ -45,16 +50,15 @@ fn run(
     algo: Cbrt2Algo,
     path: &Path,
     mut limit: Option<u32>,
-) -> Result<Progress<String>, String> {
-    let scale = scale_for_digits(digits).map_err(str::to_string)?;
+) -> Result<Progress<String>, Error> {
+    let scale = scale_for_digits(digits)?;
     let name = algo.to_string();
     if limit.is_none()
         && let Some(text) = checkpoint::cached_output(path, "cbrt2", &name, digits, true)?
     {
         return Ok(Progress::Finished(text));
     }
-    let halley = matches!(algo, Cbrt2Algo::Halley);
-    let (scaled, persist) = match cube_root(scale, path, &name, halley, &mut limit)? {
+    let (scaled, persist) = match cube_root(scale, path, &name, algo, &mut limit)? {
         Progress::Paused => return Ok(Progress::Paused),
         Progress::Finished(saved) => (saved.root, saved.persist),
     };
@@ -64,7 +68,7 @@ fn run(
         pair
     } else {
         (
-            format_scaled_cbrt2(scaled, digits).map_err(str::to_string)?,
+            format_scaled_cbrt2(scaled, digits)?,
             String::new(),
         )
     };
@@ -81,9 +85,6 @@ fn run(
     Ok(Progress::Finished(text))
 }
 
-fn save<T: Serialize>(path: &Path, value: &T, limit: &mut Option<u32>) -> Result<bool, String> {
-    checkpoint::store_and_count(path, value, limit)
-}
 
 struct SavedRoot {
     root: BigUint,
@@ -94,17 +95,24 @@ struct SavedRoot {
 fn cube_root(
     scale: u32,
     path: &Path,
-    algo: &str,
-    halley: bool,
+    algo_name: &str,
+    algo: Cbrt2Algo,
     limit: &mut Option<u32>,
-) -> Result<Progress<SavedRoot>, String> {
+) -> Result<Progress<SavedRoot>, Error> {
     if limit.is_none()
         && let Some(saved) = checkpoint::read_summary(path)?
     {
-        checkpoint::require_header(path, saved.version, &saved.tool, &saved.algo, "cbrt2", algo)?;
+        checkpoint::require_header(
+            path,
+            saved.version,
+            &saved.tool,
+            &saved.algo,
+            "cbrt2",
+            algo_name,
+        )?;
         let requested = scale + 1 - super::GUARD_DIGITS;
         if let Some(seed) = saved.seed
-            && let Some(root) = lift_exact(&seed, scale, halley)
+            && let Some(root) = lift_exact(&seed, scale, algo)
         {
             return Ok(Progress::Finished(SavedRoot {
                 root,
@@ -113,7 +121,7 @@ fn cube_root(
         }
         if let (Some(saved_digits), Some(text)) = (saved.digits, saved.text)
             && (1..requested).contains(&saved_digits)
-            && let Some(root) = lift_printed(&text, saved_digits, scale, halley)
+            && let Some(root) = lift_printed(&text, saved_digits, scale, algo)
         {
             return Ok(Progress::Finished(SavedRoot {
                 root,
@@ -124,7 +132,14 @@ fn cube_root(
     let (mut scale_now, mut root) = match checkpoint::load_json::<checkpoint::RootFile>(path)? {
         None => (0, BigUint::from(1u32)),
         Some(file) => {
-            checkpoint::require_header(path, file.version, &file.tool, &file.algo, "cbrt2", algo)?;
+            checkpoint::require_header(
+                path,
+                file.version,
+                &file.tool,
+                &file.algo,
+                "cbrt2",
+                algo_name,
+            )?;
             match file.root {
                 Some(root) => (file.scale, root),
                 None => (0, BigUint::from(1u32)),
@@ -134,7 +149,7 @@ fn cube_root(
 
     if scale_now > scale {
         let seed = root / BigUint::from(10u32).pow(scale_now - scale);
-        let root = icbrt_from_seed(&cube_radicand(scale), seed, scale, scale, halley);
+        let root = icbrt_from_seed(&cube_radicand(scale), seed, scale, scale, algo);
         return Ok(Progress::Finished(SavedRoot {
             root,
             persist: false,
@@ -159,11 +174,11 @@ fn cube_root(
         let correct = scale_now.max(1);
         let rad = cube_radicand(next);
         let seed = root * BigUint::from(10u32).pow(next - scale_now);
-        root = icbrt_from_seed(&rad, seed, correct, next, halley);
+        root = icbrt_from_seed(&rad, seed, correct, next, algo);
         scale_now = next;
         if scale_now < scale || limit.is_some() {
-            let file = RootFile::in_progress("cbrt2", algo, scale_now, root.clone());
-            if save(path, &file, limit)? {
+            let file = RootFile::in_progress("cbrt2", algo_name, scale_now, root.clone());
+            if checkpoint::store_and_count(path, &file, limit)? {
                 return Ok(Progress::Paused);
             }
         }
@@ -174,7 +189,7 @@ fn cube_root(
     }))
 }
 
-fn lift_exact(seed: &str, scale: u32, halley: bool) -> Option<BigUint> {
+fn lift_exact(seed: &str, scale: u32, algo: Cbrt2Algo) -> Option<BigUint> {
     if seed.is_empty() || seed.bytes().any(|byte| !byte.is_ascii_digit()) {
         return None;
     }
@@ -187,11 +202,11 @@ fn lift_exact(seed: &str, scale: u32, halley: bool) -> Option<BigUint> {
         shifted,
         correct,
         scale,
-        halley,
+        algo,
     ))
 }
 
-fn lift_printed(text: &str, saved_digits: u32, scale: u32, halley: bool) -> Option<BigUint> {
+fn lift_printed(text: &str, saved_digits: u32, scale: u32, algo: Cbrt2Algo) -> Option<BigUint> {
     let value = checkpoint::significant_integer(text, saved_digits)?;
     let shift = scale.checked_sub(saved_digits - 1)?;
     let seed = value * BigUint::from(10u32).pow(shift);
@@ -201,7 +216,7 @@ fn lift_printed(text: &str, saved_digits: u32, scale: u32, halley: bool) -> Opti
         seed,
         correct,
         scale,
-        halley,
+        algo,
     ))
 }
 
@@ -218,7 +233,7 @@ fn icbrt_from_seed(
     mut x: BigUint,
     mut correct: u32,
     scale: u32,
-    halley: bool,
+    algo: Cbrt2Algo,
 ) -> BigUint {
     if n.is_zero() {
         return BigUint::zero();
@@ -229,19 +244,17 @@ fn icbrt_from_seed(
     }
     let mut steps = 0u32;
     while correct < scale && steps < 64 {
-        let y = if halley {
-            halley_step(&x, n)
-        } else {
-            newton_step(&x, n)
+        let y = match algo {
+            Cbrt2Algo::Halley => halley_step(&x, n),
+            Cbrt2Algo::Newton => newton_step(&x, n),
         };
         if y.is_zero() || y == x {
             break;
         }
         x = y;
-        correct = if halley {
-            correct.saturating_mul(3).max(correct + 1)
-        } else {
-            correct.saturating_mul(2).max(correct + 1)
+        correct = match algo {
+            Cbrt2Algo::Halley => correct.saturating_mul(3).max(correct + 1),
+            Cbrt2Algo::Newton => correct.saturating_mul(2).max(correct + 1),
         };
         steps += 1;
     }
@@ -254,24 +267,49 @@ mod tests {
     use crate::cube_gt;
     use crate::{Cbrt2Algo, format_cbrt2_with_algo};
 
-    fn scratch(label: &str) -> std::path::PathBuf {
+    struct Scratch(std::path::PathBuf);
+
+    impl std::ops::Deref for Scratch {
+        type Target = std::path::Path;
+
+        fn deref(&self) -> &Self::Target {
+            &self.0
+        }
+    }
+
+    impl AsRef<std::path::Path> for Scratch {
+        fn as_ref(&self) -> &std::path::Path {
+            &self.0
+        }
+    }
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            if let Some(dir) = self.0.parent() {
+                let _ = std::fs::remove_dir_all(dir);
+            }
+        }
+    }
+
+    fn scratch(label: &str) -> Scratch {
         static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let dir =
             std::env::temp_dir().join(format!("consts-cbrt2-{label}-{}-{n}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        dir.join("checkpoint.json")
+        Scratch(dir.join("checkpoint.json"))
     }
 
     fn pause(digits: u32, algo: Cbrt2Algo, path: &Path, writes: u32) {
-        match run(digits, algo, path, Some(writes)).unwrap() {
-            Progress::Paused | Progress::Finished(_) => {}
-        }
+        assert!(matches!(
+            run(digits, algo, path, Some(writes)).unwrap(),
+            Progress::Paused
+        ));
     }
 
     #[test]
     fn lifted_roots_are_exact_floors() {
-        for halley in [false, true] {
+        for algo in [Cbrt2Algo::Newton, Cbrt2Algo::Halley] {
             let mut x = BigUint::from(1u32);
             let mut s = 0u32;
             let scale = 40u32;
@@ -283,11 +321,11 @@ mod tests {
                     x * BigUint::from(10u32).pow(next - s),
                     s.max(1),
                     next,
-                    halley,
+                    algo,
                 );
                 s = next;
-                assert!(!cube_gt(&x, &rad), "halley {halley} scale {s} high");
-                assert!(cube_gt(&(&x + 1u32), &rad), "halley {halley} scale {s} low");
+                assert!(!cube_gt(&x, &rad), "{algo:?} scale {s} high");
+                assert!(cube_gt(&(&x + 1u32), &rad), "{algo:?} scale {s} low");
             }
         }
     }
@@ -342,7 +380,10 @@ mod tests {
         .unwrap();
         let before = std::fs::read(&path).unwrap();
         let err = format_cbrt2_resumable(10, Cbrt2Algo::Newton, &path).unwrap_err();
-        assert!(err.contains("this run is cbrt2 newton"), "{err}");
+        assert!(
+            err.to_string().contains("this run is cbrt2 newton"),
+            "{err}"
+        );
         assert_eq!(std::fs::read(&path).unwrap(), before);
 
         std::fs::write(

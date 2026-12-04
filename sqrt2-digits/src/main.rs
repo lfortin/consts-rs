@@ -78,7 +78,7 @@ fn main() {
         let path = PathBuf::from(format!("sqrt2-{}.json", cli.algo));
         format_sqrt2_resumable(cli.digits, cli.algo, &path)
     } else {
-        format_sqrt2_with_algo(cli.digits, cli.algo).map_err(str::to_string)
+        format_sqrt2_with_algo(cli.digits, cli.algo)
     };
     match result {
         Ok(text) => println!("{text}"),

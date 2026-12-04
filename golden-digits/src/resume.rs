@@ -27,19 +27,25 @@ use num_bigint::BigUint;
 use serde::{Deserialize, Serialize};
 
 use super::{
-    GoldenAlgo, fib_pair, format_scaled_golden, golden_bit_limit, scale_for_digits,
+    Error, GoldenAlgo, fib_pair, format_scaled_golden, golden_bit_limit, scale_for_digits,
 };
 
 /// Format `digits` significant digits of φ, reading and writing a JSON checkpoint at `path`.
+///
+/// # Errors
+///
+/// Returns [`Error::InvalidDigits`] when `digits` is out of range, [`Error::Rounding`]
+/// when the scaled integer has the wrong width, and [`Error::Checkpoint`] when the file
+/// cannot be read or written.
 pub fn format_golden_resumable(
     digits: u32,
     algo: GoldenAlgo,
     path: &Path,
-) -> Result<String, String> {
+) -> Result<String, Error> {
     match run(digits, algo, path, None)? {
         Progress::Finished(text) => Ok(text),
         Progress::Paused => {
-            Err("internal error: checkpoint paused without a write limit".to_string())
+            Err(Error::PausedWithoutLimit)
         }
     }
 }
@@ -49,8 +55,8 @@ fn run(
     algo: GoldenAlgo,
     path: &Path,
     mut limit: Option<u32>,
-) -> Result<Progress<String>, String> {
-    let scale = scale_for_digits(digits).map_err(str::to_string)?;
+) -> Result<Progress<String>, Error> {
+    let scale = scale_for_digits(digits)?;
     let name = algo.to_string();
     if limit.is_none()
         && let Some(text) = checkpoint::cached_output(path, "golden", &name, digits, true)?
@@ -108,7 +114,7 @@ fn run(
                 pair
             } else {
                 (
-                    format_scaled_golden(phi, digits).map_err(str::to_string)?,
+                    format_scaled_golden(phi, digits)?,
                     String::new(),
                 )
             };
@@ -129,7 +135,7 @@ fn run(
                 Progress::Paused => return Ok(Progress::Paused),
                 Progress::Finished(value) => value,
             };
-            let text = format_scaled_golden(value, digits).map_err(str::to_string)?;
+            let text = format_scaled_golden(value, digits)?;
             if limit.is_none() {
                 checkpoint::commit_output(path, digits, &text, pending, stamp)?;
             }
@@ -229,7 +235,7 @@ fn fibonacci(
     path: &Path,
     algo: &str,
     limit: &mut Option<u32>,
-) -> Result<Progress<(BigUint, Option<FibFile>)>, String> {
+) -> Result<Progress<(BigUint, Option<FibFile>)>, Error> {
     let bit_limit = golden_bit_limit(scale);
     let n_target = ((bit_limit + 2) * 14_405 / 10_000 + 1).max(2);
     let mut state = match checkpoint::load_json::<FibFile>(path)? {
@@ -309,19 +315,44 @@ mod tests {
     use super::*;
     use crate::{GoldenAlgo, format_golden_with_algo};
 
-    fn scratch(label: &str) -> std::path::PathBuf {
+    struct Scratch(std::path::PathBuf);
+
+    impl std::ops::Deref for Scratch {
+        type Target = std::path::Path;
+
+        fn deref(&self) -> &Self::Target {
+            &self.0
+        }
+    }
+
+    impl AsRef<std::path::Path> for Scratch {
+        fn as_ref(&self) -> &std::path::Path {
+            &self.0
+        }
+    }
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            if let Some(dir) = self.0.parent() {
+                let _ = std::fs::remove_dir_all(dir);
+            }
+        }
+    }
+
+    fn scratch(label: &str) -> Scratch {
         static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let dir =
             std::env::temp_dir().join(format!("consts-golden-{label}-{}-{n}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        dir.join("checkpoint.json")
+        Scratch(dir.join("checkpoint.json"))
     }
 
     fn pause(digits: u32, algo: GoldenAlgo, path: &Path, writes: u32) {
-        match run(digits, algo, path, Some(writes)).unwrap() {
-            Progress::Paused | Progress::Finished(_) => {}
-        }
+        assert!(matches!(
+            run(digits, algo, path, Some(writes)).unwrap(),
+            Progress::Paused
+        ));
     }
 
     #[test]
@@ -408,7 +439,10 @@ mod tests {
         .unwrap();
         let before = std::fs::read(&path).unwrap();
         let err = format_golden_resumable(10, GoldenAlgo::Newton, &path).unwrap_err();
-        assert!(err.contains("this run is golden newton"), "{err}");
+        assert!(
+            err.to_string().contains("this run is golden newton"),
+            "{err}"
+        );
         assert_eq!(std::fs::read(&path).unwrap(), before);
 
         std::fs::write(

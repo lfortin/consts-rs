@@ -78,7 +78,7 @@ fn main() {
         let path = PathBuf::from(format!("golden-{}.json", cli.algo));
         format_golden_resumable(cli.digits, cli.algo, &path)
     } else {
-        format_golden_with_algo(cli.digits, cli.algo).map_err(str::to_string)
+        format_golden_with_algo(cli.digits, cli.algo)
     };
     match result {
         Ok(text) => println!("{text}"),

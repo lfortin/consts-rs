@@ -28,7 +28,7 @@ use num_traits::Zero;
 use serde::{Deserialize, Serialize};
 
 use super::{
-    AtanSplit, CHUD_C, ChudSplit, GUARD_DIGITS, PiAlgo, format_scaled_pi, merge_arctan,
+    AtanSplit, CHUD_C, ChudSplit, Error, GUARD_DIGITS, PiAlgo, format_scaled_pi, merge_arctan,
     merge_chudnovsky, scale_for_digits, split_arctan, split_chudnovsky, terms_needed,
 };
 
@@ -37,11 +37,18 @@ use super::{
 /// A missing file starts from scratch. `chudnovsky` and `binary-split` continue from the
 /// saved sums, including when this request asks for more digits than the file holds.
 /// `machin` continues only when the file was written for the same digit count.
-pub fn format_pi_resumable(digits: u32, algo: PiAlgo, path: &Path) -> Result<String, String> {
+///
+/// # Errors
+///
+/// Returns [`Error::InvalidDigits`] when `digits` is out of range, [`Error::ScaleLocked`]
+/// when a Machin checkpoint was saved at a different count, and [`Error::Checkpoint`]
+/// when the file cannot be read or written. A negative saved sum or a Machin underflow
+/// is also an error.
+pub fn format_pi_resumable(digits: u32, algo: PiAlgo, path: &Path) -> Result<String, Error> {
     match run(digits, algo, path, None)? {
         Progress::Finished(text) => Ok(text),
         Progress::Paused => {
-            Err("internal error: checkpoint paused without a write limit".to_string())
+            Err(Error::PausedWithoutLimit)
         }
     }
 }
@@ -51,8 +58,8 @@ fn run(
     algo: PiAlgo,
     path: &Path,
     mut limit: Option<u32>,
-) -> Result<Progress<String>, String> {
-    let scale = scale_for_digits(digits).map_err(str::to_string)?;
+) -> Result<Progress<String>, Error> {
+    let scale = scale_for_digits(digits)?;
     if limit.is_none()
         && let Some(text) = checkpoint::cached_output(
             path,
@@ -78,7 +85,7 @@ fn run(
             Progress::Finished(value) => value,
         },
     };
-    let text = format_scaled_pi(scaled, digits).map_err(str::to_string)?;
+    let text = format_scaled_pi(scaled, digits)?;
     if limit.is_none() {
         match pending {
             Saved::Ready => checkpoint::store_output(path, digits, &text)?,
@@ -119,10 +126,6 @@ fn stamp_machin(state: &mut MachinFile, digits: u32, text: &str) {
     state.text = Some(text.to_string());
 }
 
-fn save<T: Serialize>(path: &Path, value: &T, limit: &mut Option<u32>) -> Result<bool, String> {
-    checkpoint::store_and_count(path, value, limit)
-}
-
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ChudFile {
@@ -154,7 +157,7 @@ fn chudnovsky(
     scale: u32,
     path: &Path,
     limit: &mut Option<u32>,
-) -> Result<Progress<(BigUint, Saved)>, String> {
+) -> Result<Progress<(BigUint, Saved)>, Error> {
     let needed = super::chudnovsky_terms(scale);
     if let Some(value) = chudnovsky_from_saved(scale, path, needed)? {
         return Ok(Progress::Finished((value, Saved::Ready)));
@@ -198,13 +201,17 @@ fn chudnovsky(
 
     let mut extended = false;
     while terms_done < needed {
-        let end = checkpoint::next_doubling(u64::from(terms_done), u64::from(needed)) as u32;
+        let end = u32::try_from(checkpoint::next_doubling(
+            u64::from(terms_done),
+            u64::from(needed),
+        ))
+        .expect("next_doubling is capped by a u32 term count");
         let block = split_chudnovsky(terms_done, end, &q_factor);
         split = merge_chudnovsky(split, block);
         terms_done = end;
         extended = true;
         if (terms_done < needed || limit.is_some())
-            && save(path, &chud_file(&split, terms_done, None), limit)?
+            && checkpoint::store_and_count(path, &chud_file(&split, terms_done, None), limit)?
         {
             return Ok(Progress::Paused);
         }
@@ -226,7 +233,7 @@ fn chudnovsky(
             Saved::Chud(chud_file(&split, terms_done, Some((scale, root)))),
         )));
     }
-    if save(
+    if checkpoint::store_and_count(
         path,
         &chud_file(&split, terms_done, Some((scale, root))),
         limit,
@@ -261,11 +268,11 @@ fn chudnovsky_value(
     scale: u32,
     split: &ChudSplit,
     saved_root: Option<(u32, BigUint)>,
-) -> Result<(BigUint, BigUint), String> {
+) -> Result<(BigUint, BigUint), Error> {
     let t = split
         .t
         .to_biguint()
-        .ok_or("checkpoint Chudnovsky sum is negative")?;
+        .ok_or(Error::NegativeChudnovsky)?;
     let n = BigUint::from(10005u32) * &one * &one;
     drop(one);
     let sqrt_scaled = match saved_root {
@@ -297,7 +304,7 @@ fn chudnovsky_from_saved(
     scale: u32,
     path: &Path,
     needed: u32,
-) -> Result<Option<BigUint>, String> {
+) -> Result<Option<BigUint>, Error> {
     let Some(saved) = checkpoint::read_summary(path)? else {
         return Ok(None);
     };
@@ -324,11 +331,11 @@ fn chudnovsky_from_saved(
         .into_iter()
         .next()
         .and_then(|value| value.to_biguint())
-        .ok_or("checkpoint Chudnovsky sum is negative")?;
+        .ok_or(Error::NegativeChudnovsky)?;
     let q = uints
         .into_iter()
         .next()
-        .ok_or("checkpoint Chudnovsky q is missing")?;
+        .ok_or(Error::MissingChudnovskyFactor)?;
     let one = BigUint::from(10u32).pow(scale);
     Ok(Some(chudnovsky_value_seeded(
         one,
@@ -347,7 +354,7 @@ fn chudnovsky_value_seeded(
     text: &str,
     saved_digits: u32,
     scale: u32,
-) -> Result<BigUint, String> {
+) -> Result<BigUint, Error> {
     let n = BigUint::from(10005u32) * &one * &one;
     drop(one);
     let sqrt_scaled =
@@ -420,7 +427,7 @@ fn binary_split(
     scale: u32,
     path: &Path,
     limit: &mut Option<u32>,
-) -> Result<Progress<(BigUint, Saved)>, String> {
+) -> Result<Progress<(BigUint, Saved)>, Error> {
     let mut state = match checkpoint::load_json::<BinarySplitFile>(path)? {
         None => BinarySplitFile {
             version: checkpoint::VERSION,
@@ -446,11 +453,25 @@ fn binary_split(
 
     let needed239 = terms_needed(239, scale);
     let defer_leading = limit.is_none() && state.atan239.terms_done >= needed239;
-    let leading = advance_atan(true, 5, terms_needed(5, scale), path, &mut state, limit, defer_leading)?;
+    let leading = advance_atan(
+        Atan::Five,
+        terms_needed(5, scale),
+        path,
+        &mut state,
+        limit,
+        defer_leading,
+    )?;
     if leading.paused {
         return Ok(Progress::Paused);
     }
-    let trailing = advance_atan(false, 239, needed239, path, &mut state, limit, limit.is_none())?;
+    let trailing = advance_atan(
+        Atan::TwoThirtyNine,
+        needed239,
+        path,
+        &mut state,
+        limit,
+        limit.is_none(),
+    )?;
     if trailing.paused {
         return Ok(Progress::Paused);
     }
@@ -475,33 +496,51 @@ struct Advance {
     dirty: bool,
 }
 
-/// Extend one arctangent series. `leading` selects `atan(1/5)`.
-/// `true` means the write budget was spent.
+/// Which Machin arctangent a resume step is extending.
+#[derive(Clone, Copy)]
+enum Atan {
+    /// `atan(1/5)`.
+    Five,
+    /// `atan(1/239)`.
+    TwoThirtyNine,
+}
+
+impl Atan {
+    fn reciprocal(self) -> u32 {
+        match self {
+            Atan::Five => 5,
+            Atan::TwoThirtyNine => 239,
+        }
+    }
+}
+
+/// Extend one arctangent series.
 fn advance_atan(
-    leading: bool,
-    x: u32,
+    which: Atan,
     needed: u32,
     path: &Path,
     file: &mut BinarySplitFile,
     limit: &mut Option<u32>,
     defer_final: bool,
-) -> Result<Advance, String> {
+) -> Result<Advance, Error> {
+    let x = which.reciprocal();
     let x_int = BigUint::from(x);
     let y = &x_int * &x_int;
     let mut dirty = false;
-    while series(file, leading).terms_done < needed {
-        let start = series(file, leading).terms_done;
-        let end = checkpoint::next_doubling(u64::from(start), u64::from(needed)) as u32;
+    while series(file, which).terms_done < needed {
+        let start = series(file, which).terms_done;
+        let end = u32::try_from(checkpoint::next_doubling(u64::from(start), u64::from(needed)))
+            .expect("next_doubling is capped by a u32 term count");
         let block = split_arctan(start, end, &y);
-        let merged = merge_arctan(series_split(series(file, leading)), block);
-        let series = series_mut(file, leading);
+        let merged = merge_arctan(take_split(series_mut(file, which)), block);
+        let series = series_mut(file, which);
         series.p = merged.p;
         series.q = merged.q;
         series.t = merged.t;
         series.terms_done = end;
         dirty = true;
         let write = series.terms_done < needed || !defer_final;
-        if write && save(path, file, limit)? {
+        if write && checkpoint::store_and_count(path, file, limit)? {
             return Ok(Advance {
                 paused: true,
                 dirty: false,
@@ -517,15 +556,17 @@ fn advance_atan(
     })
 }
 
-fn series(file: &BinarySplitFile, leading: bool) -> &AtanSeriesFile {
-    if leading { &file.atan5 } else { &file.atan239 }
+fn series(file: &BinarySplitFile, which: Atan) -> &AtanSeriesFile {
+    match which {
+        Atan::Five => &file.atan5,
+        Atan::TwoThirtyNine => &file.atan239,
+    }
 }
 
-fn series_mut(file: &mut BinarySplitFile, leading: bool) -> &mut AtanSeriesFile {
-    if leading {
-        &mut file.atan5
-    } else {
-        &mut file.atan239
+fn series_mut(file: &mut BinarySplitFile, which: Atan) -> &mut AtanSeriesFile {
+    match which {
+        Atan::Five => &mut file.atan5,
+        Atan::TwoThirtyNine => &mut file.atan239,
     }
 }
 
@@ -538,19 +579,19 @@ fn atan_identity() -> AtanSeriesFile {
     }
 }
 
-fn series_split(series: &AtanSeriesFile) -> AtanSplit {
+fn take_split(series: &mut AtanSeriesFile) -> AtanSplit {
     AtanSplit {
-        p: series.p.clone(),
-        q: series.q.clone(),
-        t: series.t.clone(),
+        p: std::mem::take(&mut series.p),
+        q: std::mem::take(&mut series.q),
+        t: std::mem::take(&mut series.t),
     }
 }
 
-fn atan_value(x: u32, one: &BigUint, series: &AtanSeriesFile) -> Result<BigUint, String> {
+fn atan_value(x: u32, one: &BigUint, series: &AtanSeriesFile) -> Result<BigUint, Error> {
     let t = series
         .t
         .to_biguint()
-        .ok_or("checkpoint arctangent sum is negative")?;
+        .ok_or(Error::NegativeArctangent)?;
     let x_int = BigUint::from(x);
     let numerator = t * one * &x_int;
     let denominator = &series.q * &series.p;
@@ -589,7 +630,7 @@ fn machin(
     scale: u32,
     path: &Path,
     limit: &mut Option<u32>,
-) -> Result<Progress<(BigUint, Saved)>, String> {
+) -> Result<Progress<(BigUint, Saved)>, Error> {
     let mut state = match checkpoint::load_json::<MachinFile>(path)? {
         None => {
             let one = BigUint::from(10u32).pow(scale);
@@ -614,11 +655,11 @@ fn machin(
     };
 
     let defer_leading = limit.is_none() && state.atan239.done;
-    let leading = advance_taylor(true, 5, path, &mut state, limit, defer_leading)?;
+    let leading = advance_taylor(Atan::Five, path, &mut state, limit, defer_leading)?;
     if leading.paused {
         return Ok(Progress::Paused);
     }
-    let trailing = advance_taylor(false, 239, path, &mut state, limit, limit.is_none())?;
+    let trailing = advance_taylor(Atan::TwoThirtyNine, path, &mut state, limit, limit.is_none())?;
     if trailing.paused {
         return Ok(Progress::Paused);
     }
@@ -645,19 +686,22 @@ fn taylor_start(x: u32, one: &BigUint) -> TaylorFile {
 }
 
 fn advance_taylor(
-    leading: bool,
-    x: u32,
+    which: Atan,
     path: &Path,
     file: &mut MachinFile,
     limit: &mut Option<u32>,
     defer_final: bool,
-) -> Result<Advance, String> {
+) -> Result<Advance, Error> {
+    let x = which.reciprocal();
     let x_squared = BigUint::from(x) * x;
     let mut dirty = false;
-    while !taylor(file, leading).done {
-        let target = checkpoint::next_doubling(u64::from(taylor(file, leading).steps), u64::MAX);
-        while u64::from(taylor(file, leading).steps) < target {
-            let series = taylor_mut(file, leading);
+    while !taylor(file, which).done {
+        let target = checkpoint::next_doubling(
+            u64::from(taylor(file, which).steps),
+            u64::from(u32::MAX),
+        );
+        while u64::from(taylor(file, which).steps) < target {
+            let series = taylor_mut(file, which);
             series.term /= &x_squared;
             if series.term.is_zero() {
                 series.done = true;
@@ -670,9 +714,7 @@ fn advance_taylor(
             }
             if series.subtract {
                 if series.total < delta {
-                    return Err(
-                        "checkpoint Machin total underflowed while subtracting a term".to_string(),
-                    );
+                    return Err(Error::MachinUnderflow);
                 }
                 series.total -= &delta;
             } else {
@@ -687,8 +729,8 @@ fn advance_taylor(
             series.steps += 1;
         }
         dirty = true;
-        let write = !taylor(file, leading).done || !defer_final;
-        if write && save(path, file, limit)? {
+        let write = !taylor(file, which).done || !defer_final;
+        if write && checkpoint::store_and_count(path, file, limit)? {
             return Ok(Advance {
                 paused: true,
                 dirty: false,
@@ -704,24 +746,27 @@ fn advance_taylor(
     })
 }
 
-fn taylor(file: &MachinFile, leading: bool) -> &TaylorFile {
-    if leading { &file.atan5 } else { &file.atan239 }
-}
-
-fn taylor_mut(file: &mut MachinFile, leading: bool) -> &mut TaylorFile {
-    if leading {
-        &mut file.atan5
-    } else {
-        &mut file.atan239
+fn taylor(file: &MachinFile, which: Atan) -> &TaylorFile {
+    match which {
+        Atan::Five => &file.atan5,
+        Atan::TwoThirtyNine => &file.atan239,
     }
 }
 
-fn scale_locked(path: &Path, algo: &str, saved_scale: u32) -> String {
+fn taylor_mut(file: &mut MachinFile, which: Atan) -> &mut TaylorFile {
+    match which {
+        Atan::Five => &mut file.atan5,
+        Atan::TwoThirtyNine => &mut file.atan239,
+    }
+}
+
+fn scale_locked(path: &Path, algo: &'static str, saved_scale: u32) -> Error {
     let saved_digits = saved_scale + 1 - GUARD_DIGITS;
-    format!(
-        "{algo} checkpoint {} was saved at {saved_digits} digits; this algorithm cannot continue to a different digit count",
-        path.display()
-    )
+    Error::ScaleLocked {
+        algo,
+        path: path.to_path_buf(),
+        saved_digits,
+    }
 }
 
 #[cfg(test)]
@@ -729,19 +774,44 @@ mod tests {
     use super::*;
     use crate::{PiAlgo, format_pi_with_algo};
 
-    fn scratch(label: &str) -> std::path::PathBuf {
+    struct Scratch(std::path::PathBuf);
+
+    impl std::ops::Deref for Scratch {
+        type Target = std::path::Path;
+
+        fn deref(&self) -> &Self::Target {
+            &self.0
+        }
+    }
+
+    impl AsRef<std::path::Path> for Scratch {
+        fn as_ref(&self) -> &std::path::Path {
+            &self.0
+        }
+    }
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            if let Some(dir) = self.0.parent() {
+                let _ = std::fs::remove_dir_all(dir);
+            }
+        }
+    }
+
+    fn scratch(label: &str) -> Scratch {
         static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let dir =
             std::env::temp_dir().join(format!("consts-pi-{label}-{}-{n}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        dir.join("checkpoint.json")
+        Scratch(dir.join("checkpoint.json"))
     }
 
     fn pause(digits: u32, algo: PiAlgo, path: &Path, writes: u32) {
-        match run(digits, algo, path, Some(writes)).unwrap() {
-            Progress::Paused | Progress::Finished(_) => {}
-        }
+        assert!(matches!(
+            run(digits, algo, path, Some(writes)).unwrap(),
+            Progress::Paused
+        ));
     }
 
     #[test]
@@ -813,7 +883,10 @@ mod tests {
         let before = std::fs::read(&path).unwrap();
         for digits in [5u32, 12] {
             let err = format_pi_resumable(digits, PiAlgo::Machin, &path).unwrap_err();
-            assert!(err.contains("saved at 8 digits"), "digits {digits}: {err}");
+            assert!(
+                err.to_string().contains("saved at 8 digits"),
+                "digits {digits}: {err}"
+            );
             assert_eq!(std::fs::read(&path).unwrap(), before);
         }
         let same = format_pi_resumable(8, PiAlgo::Machin, &path).unwrap();
@@ -854,7 +927,10 @@ mod tests {
         .unwrap();
         let before = std::fs::read(&path).unwrap();
         let err = format_pi_resumable(10, PiAlgo::Chudnovsky, &path).unwrap_err();
-        assert!(err.contains("this run is pi chudnovsky"), "{err}");
+        assert!(
+            err.to_string().contains("this run is pi chudnovsky"),
+            "{err}"
+        );
         assert_eq!(std::fs::read(&path).unwrap(), before);
 
         std::fs::write(

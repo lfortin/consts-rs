@@ -25,14 +25,22 @@ use checkpoint::{IsqrtResume, Progress, RootFile};
 use num_bigint::BigUint;
 use serde::{Deserialize, Serialize};
 
-use super::{Sqrt3Algo, convergent_bits, format_scaled_sqrt3, pell_pow, scale_for_digits};
+use super::{
+    Error, Sqrt3Algo, convergent_bits, format_scaled_sqrt3, pell_pow, scale_for_digits,
+};
 
 /// Format `digits` significant digits of √3, reading and writing a JSON checkpoint at `path`.
-pub fn format_sqrt3_resumable(digits: u32, algo: Sqrt3Algo, path: &Path) -> Result<String, String> {
+///
+/// # Errors
+///
+/// Returns [`Error::InvalidDigits`] when `digits` is out of range, [`Error::Rounding`]
+/// when the scaled integer has the wrong width, and [`Error::Checkpoint`] when the file
+/// cannot be read or written.
+pub fn format_sqrt3_resumable(digits: u32, algo: Sqrt3Algo, path: &Path) -> Result<String, Error> {
     match run(digits, algo, path, None)? {
         Progress::Finished(text) => Ok(text),
         Progress::Paused => {
-            Err("internal error: checkpoint paused without a write limit".to_string())
+            Err(Error::PausedWithoutLimit)
         }
     }
 }
@@ -42,8 +50,8 @@ fn run(
     algo: Sqrt3Algo,
     path: &Path,
     mut limit: Option<u32>,
-) -> Result<Progress<String>, String> {
-    let scale = scale_for_digits(digits).map_err(str::to_string)?;
+) -> Result<Progress<String>, Error> {
+    let scale = scale_for_digits(digits)?;
     let name = algo.to_string();
     if limit.is_none()
         && let Some(text) = checkpoint::cached_output(path, "sqrt3", &name, digits, true)?
@@ -74,7 +82,7 @@ fn run(
                 Progress::Paused => return Ok(Progress::Paused),
                 Progress::Finished(value) => value,
             };
-            let text = format_scaled_sqrt3(value, digits).map_err(str::to_string)?;
+            let text = format_scaled_sqrt3(value, digits)?;
             if limit.is_none() {
                 checkpoint::commit_output(path, digits, &text, pending, stamp)?;
             }
@@ -90,7 +98,7 @@ fn finish_root(
     scale: u32,
     saved: checkpoint::SavedRoot,
     limit: &Option<u32>,
-) -> Result<Progress<String>, String> {
+) -> Result<Progress<String>, Error> {
     let checkpoint::SavedRoot { root, persist } = saved;
     let (text, seed) = if persist {
         let pair = checkpoint::display_and_seed(&root, digits, super::GUARD_DIGITS)?;
@@ -98,7 +106,7 @@ fn finish_root(
         pair
     } else {
         (
-            format_scaled_sqrt3(root, digits).map_err(str::to_string)?,
+            format_scaled_sqrt3(root, digits)?,
             String::new(),
         )
     };
@@ -142,7 +150,7 @@ fn sqrt3_cf(
     path: &Path,
     algo: &str,
     limit: &mut Option<u32>,
-) -> Result<Progress<(BigUint, Option<PellFile>)>, String> {
+) -> Result<Progress<(BigUint, Option<PellFile>)>, Error> {
     let needed_bits = convergent_bits(scale);
     let k_target = ((needed_bits + 2) * 5264 / 10_000 + 1).max(1);
     let mut state = match checkpoint::load_json::<PellFile>(path)? {
@@ -218,19 +226,44 @@ mod tests {
     use super::*;
     use crate::{Sqrt3Algo, format_sqrt3_with_algo};
 
-    fn scratch(label: &str) -> std::path::PathBuf {
+    struct Scratch(std::path::PathBuf);
+
+    impl std::ops::Deref for Scratch {
+        type Target = std::path::Path;
+
+        fn deref(&self) -> &Self::Target {
+            &self.0
+        }
+    }
+
+    impl AsRef<std::path::Path> for Scratch {
+        fn as_ref(&self) -> &std::path::Path {
+            &self.0
+        }
+    }
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            if let Some(dir) = self.0.parent() {
+                let _ = std::fs::remove_dir_all(dir);
+            }
+        }
+    }
+
+    fn scratch(label: &str) -> Scratch {
         static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let dir =
             std::env::temp_dir().join(format!("consts-sqrt3-{label}-{}-{n}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        dir.join("checkpoint.json")
+        Scratch(dir.join("checkpoint.json"))
     }
 
     fn pause(digits: u32, algo: Sqrt3Algo, path: &Path, writes: u32) {
-        match run(digits, algo, path, Some(writes)).unwrap() {
-            Progress::Paused | Progress::Finished(_) => {}
-        }
+        assert!(matches!(
+            run(digits, algo, path, Some(writes)).unwrap(),
+            Progress::Paused
+        ));
     }
 
     #[test]
@@ -303,7 +336,10 @@ mod tests {
         .unwrap();
         let before = std::fs::read(&path).unwrap();
         let err = format_sqrt3_resumable(10, Sqrt3Algo::Newton, &path).unwrap_err();
-        assert!(err.contains("this run is sqrt3 newton"), "{err}");
+        assert!(
+            err.to_string().contains("this run is sqrt3 newton"),
+            "{err}"
+        );
         assert_eq!(std::fs::read(&path).unwrap(), before);
 
         std::fs::write(

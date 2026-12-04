@@ -39,7 +39,7 @@ pi 10
 3.141592654
 ```
 
-`--version` (`-V`) prints the version from `Cargo.toml` with a `v` prefix, for example `v0.1.0`. `--help` (`-h`) prints usage.
+`--version` (`-V`) prints the version from `Cargo.toml` with a `v` prefix, for example `v0.9.0`. `--help` (`-h`) prints usage.
 
 Requests above 1000000000 digits are rejected so the program does not run until it exhausts memory.
 

@@ -26,9 +26,50 @@ mod resume;
 
 pub use resume::format_pi_resumable;
 
+use std::path::PathBuf;
+
 use num_bigint::{BigInt, BigUint};
 use num_integer::Integer;
 use num_traits::Zero;
+
+/// Failure while computing digits or reading a checkpoint.
+#[derive(Debug, thiserror::Error)]
+pub enum Error {
+    /// `digits` was `0` or greater than [`MAX_DIGITS`].
+    #[error("digit count must be from 1 to 1000000000")]
+    InvalidDigits,
+    /// Rounding did not produce `digits` significant digits.
+    #[error("internal error: pi rounding produced an unexpected length")]
+    Rounding,
+    /// A resumable run stopped without a caller-supplied write budget.
+    #[error("internal error: checkpoint paused without a write limit")]
+    PausedWithoutLimit,
+    /// Machin was saved at a different digit count.
+    #[error("{algo} checkpoint {path} was saved at {saved_digits} digits; this algorithm cannot continue to a different digit count")]
+    ScaleLocked {
+        /// Algorithm name stored in the message.
+        algo: &'static str,
+        /// Checkpoint path.
+        path: PathBuf,
+        /// Digit count implied by the saved scale.
+        saved_digits: u32,
+    },
+    /// A Chudnovsky numerator was negative.
+    #[error("checkpoint Chudnovsky sum is negative")]
+    NegativeChudnovsky,
+    /// An arctangent numerator was negative.
+    #[error("checkpoint arctangent sum is negative")]
+    NegativeArctangent,
+    /// The Chudnovsky denominator field was absent.
+    #[error("checkpoint Chudnovsky q is missing")]
+    MissingChudnovskyFactor,
+    /// A Machin subtraction exceeded the running total.
+    #[error("checkpoint Machin total underflowed while subtracting a term")]
+    MachinUnderflow,
+    /// Checkpoint I/O or parsing failed.
+    #[error(transparent)]
+    Checkpoint(#[from] checkpoint::Error),
+}
 
 /// Largest digit count the CLI and library will compute.
 pub const MAX_DIGITS: u32 = 1_000_000_000;
@@ -67,7 +108,18 @@ impl std::fmt::Display for PiAlgo {
 /// `3`. The last digit is rounded half up.
 ///
 /// Uses [`PiAlgo::default`].
-pub fn format_pi(digits: u32) -> Result<String, &'static str> {
+///
+/// # Examples
+///
+/// ```
+/// assert_eq!(pi_digits::format_pi(5).unwrap(), "3.1416");
+/// ```
+///
+/// # Errors
+///
+/// Returns [`Error::InvalidDigits`] when `digits` is `0` or greater than [`MAX_DIGITS`].
+/// Returns [`Error::Rounding`] when the scaled integer does not have `digits` digits.
+pub fn format_pi(digits: u32) -> Result<String, Error> {
     format_pi_with_algo(digits, PiAlgo::default())
 }
 
@@ -75,24 +127,31 @@ pub fn format_pi(digits: u32) -> Result<String, &'static str> {
 ///
 /// Output matches [`format_pi`]: one digit is `3`, larger counts include a
 /// decimal point after the leading `3`, and the last digit is rounded half up.
-pub fn format_pi_with_algo(digits: u32, algo: PiAlgo) -> Result<String, &'static str> {
+///
+/// # Errors
+///
+/// Returns [`Error::InvalidDigits`] when `digits` is `0` or greater than [`MAX_DIGITS`].
+/// Returns [`Error::Rounding`] when the scaled integer does not have `digits` digits.
+/// Returns [`Error::NegativeChudnovsky`] or [`Error::NegativeArctangent`] when a series
+/// numerator that must be positive is negative.
+pub fn format_pi_with_algo(digits: u32, algo: PiAlgo) -> Result<String, Error> {
     let scale = scale_for_digits(digits)?;
     let pi_scaled = match algo {
         PiAlgo::Machin => pi_machin(BigUint::from(10u32).pow(scale)),
-        PiAlgo::BinarySplit => pi_binary_split(scale),
-        PiAlgo::Chudnovsky => compute_pi_chudnovsky(scale),
+        PiAlgo::BinarySplit => pi_binary_split(scale)?,
+        PiAlgo::Chudnovsky => compute_pi_chudnovsky(scale)?,
     };
     format_scaled_pi(pi_scaled, digits)
 }
 
-fn scale_for_digits(digits: u32) -> Result<u32, &'static str> {
+fn scale_for_digits(digits: u32) -> Result<u32, Error> {
     if !(1..=MAX_DIGITS).contains(&digits) {
-        return Err("digit count must be from 1 to 1000000000");
+        return Err(Error::InvalidDigits);
     }
     Ok(digits - 1 + GUARD_DIGITS)
 }
 
-fn format_scaled_pi(pi_scaled: BigUint, digits: u32) -> Result<String, &'static str> {
+fn format_scaled_pi(pi_scaled: BigUint, digits: u32) -> Result<String, Error> {
     let guard = BigUint::from(GUARD_SCALE);
     let half = BigUint::from(GUARD_SCALE / 2);
     let (mut kept, remainder) = pi_scaled.div_rem(&guard);
@@ -102,7 +161,7 @@ fn format_scaled_pi(pi_scaled: BigUint, digits: u32) -> Result<String, &'static 
 
     let mut text = kept.to_string();
     if text.len() != digits as usize {
-        return Err("internal error: pi rounding produced an unexpected length");
+        return Err(Error::Rounding);
     }
 
     if digits != 1 {
@@ -149,15 +208,15 @@ fn arctan_reciprocal(x: u32, one: &BigUint) -> BigUint {
     total
 }
 
-fn pi_binary_split(scale: u32) -> BigUint {
-    let atan5 = arctan_parts(5, scale);
-    let atan239 = arctan_parts(239, scale);
+fn pi_binary_split(scale: u32) -> Result<BigUint, Error> {
+    let atan5 = arctan_parts(5, scale)?;
+    let atan239 = arctan_parts(239, scale)?;
     let one = BigUint::from(10u32).pow(scale);
     let atan5 = atan_scaled(5, &one, atan5);
     let atan239 = atan_scaled(239, &one, atan239);
     drop(one);
     // pi/4 = 4*arctan(1/5) - arctan(1/239)
-    (atan5 * 4u32 - atan239) * 4u32
+    Ok((atan5 * 4u32 - atan239) * 4u32)
 }
 
 struct AtanParts {
@@ -166,7 +225,7 @@ struct AtanParts {
 }
 
 /// Numerator and denominator of arctan(1/x), before scaling by `10^scale`.
-fn arctan_parts(x: u32, scale: u32) -> AtanParts {
+fn arctan_parts(x: u32, scale: u32) -> Result<AtanParts, Error> {
     let terms = terms_needed(x, scale);
     let x_int = BigUint::from(x);
     let y = &x_int * &x_int;
@@ -174,11 +233,11 @@ fn arctan_parts(x: u32, scale: u32) -> AtanParts {
     let t = split
         .t
         .to_biguint()
-        .expect("arctan series starting at zero is positive");
-    AtanParts {
+        .ok_or(Error::NegativeArctangent)?;
+    Ok(AtanParts {
         t,
         denom: split.q * split.p,
-    }
+    })
 }
 
 fn atan_scaled(x: u32, one: &BigUint, parts: AtanParts) -> BigUint {
@@ -194,10 +253,8 @@ fn terms_needed(x: u32, scale: u32) -> u32 {
     if !terms.is_finite() || terms < 1.0 {
         return 1;
     }
-    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-    {
-        (terms as u32).max(1)
-    }
+    let capped = terms.min(f64::from(u32::MAX));
+    u32::try_from(capped as u64).unwrap_or(u32::MAX).max(1)
 }
 
 /// Binary split of Σ (-1)^k / ((2k+1) y^k) for k in `[start, end)`.
@@ -219,14 +276,14 @@ const CHUD_C: u32 = 640_320;
 ///
 /// `426880 √10005 / π = Σ (-1)^k (6k)! (A + Bk) / ((3k)! (k!)^3 C^(3k))`.
 /// Binary splitting computes that sum as `t/q`, then one division yields pi.
-fn compute_pi_chudnovsky(scale: u32) -> BigUint {
+fn compute_pi_chudnovsky(scale: u32) -> Result<BigUint, Error> {
     let c = BigUint::from(CHUD_C);
     let q_factor = (&c * &c * c) / 24u32;
     let split = split_chudnovsky(0, chudnovsky_terms(scale), &q_factor);
     let t = split
         .t
         .to_biguint()
-        .expect("Chudnovsky sum starting at zero is positive");
+        .ok_or(Error::NegativeChudnovsky)?;
     // π * 10^scale = 426880 * √(10005) * 10^scale * q / t
     let sqrt_scaled = {
         let n = {
@@ -235,7 +292,7 @@ fn compute_pi_chudnovsky(scale: u32) -> BigUint {
         };
         n.sqrt()
     };
-    split.q * 426_880u32 * sqrt_scaled / t
+    Ok(split.q * 426_880u32 * sqrt_scaled / t)
 }
 
 fn chudnovsky_terms(scale: u32) -> u32 {
@@ -359,11 +416,17 @@ mod tests {
 
     #[test]
     fn rejects_out_of_range() {
-        assert!(format_pi(0).is_err());
-        assert!(format_pi(MAX_DIGITS + 1).is_err());
+        let message = "digit count must be from 1 to 1000000000";
+        assert_eq!(format_pi(0).unwrap_err().to_string(), message);
+        assert_eq!(format_pi(MAX_DIGITS + 1).unwrap_err().to_string(), message);
         for algo in [PiAlgo::Machin, PiAlgo::BinarySplit, PiAlgo::Chudnovsky] {
-            assert!(format_pi_with_algo(0, algo).is_err());
-            assert!(format_pi_with_algo(MAX_DIGITS + 1, algo).is_err());
+            assert_eq!(format_pi_with_algo(0, algo).unwrap_err().to_string(), message);
+            assert_eq!(
+                format_pi_with_algo(MAX_DIGITS + 1, algo)
+                    .unwrap_err()
+                    .to_string(),
+                message
+            );
         }
     }
 

@@ -78,7 +78,7 @@ fn main() {
         let path = PathBuf::from(format!("cbrt2-{}.json", cli.algo));
         format_cbrt2_resumable(cli.digits, cli.algo, &path)
     } else {
-        format_cbrt2_with_algo(cli.digits, cli.algo).map_err(str::to_string)
+        format_cbrt2_with_algo(cli.digits, cli.algo)
     };
     match result {
         Ok(text) => println!("{text}"),

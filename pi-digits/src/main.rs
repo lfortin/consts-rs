@@ -74,7 +74,7 @@ fn main() {
         let path = PathBuf::from(format!("pi-{}.json", cli.algo));
         format_pi_resumable(cli.digits, cli.algo, &path)
     } else {
-        format_pi_with_algo(cli.digits, cli.algo).map_err(str::to_string)
+        format_pi_with_algo(cli.digits, cli.algo)
     };
     match result {
         Ok(text) => println!("{text}"),
