@@ -132,7 +132,7 @@ fn format_scaled_golden(phi_scaled: BigUint, digits: u32) -> Result<String, Erro
         kept += 1u32;
     }
 
-    let mut text = kept.to_string();
+    let mut text = checkpoint::decimal_digits(&kept);
     if text.len() != digits as usize {
         return Err(Error::Rounding);
     }
@@ -266,8 +266,14 @@ fn fib_pair(n: u64) -> (BigUint, BigUint) {
     }
     let (a, b) = fib_pair(n / 2);
     // F(2k) = F(k) (2 F(k+1) - F(k)), F(2k+1) = F(k+1)^2 + F(k)^2.
-    let c = &a * ((&b << 1) - &a);
-    let d = &a * &a + &b * &b;
+    let twice_minus = (&b << 1) - &a;
+    let parallel = a.bits() >= checkpoint::PARALLEL_BITS || b.bits() >= checkpoint::PARALLEL_BITS;
+    let ((c, aa), bb) = checkpoint::fork(
+        parallel,
+        || checkpoint::fork(parallel, || &a * &twice_minus, || &a * &a),
+        || &b * &b,
+    );
+    let d = aa + bb;
     if n.is_multiple_of(2) {
         (c, d)
     } else {

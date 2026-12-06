@@ -128,7 +128,7 @@ fn format_scaled_cbrt2(cbrt2_scaled: BigUint, digits: u32) -> Result<String, Err
         kept += 1u32;
     }
 
-    let mut text = kept.to_string();
+    let mut text = checkpoint::decimal_digits(&kept);
     if text.len() != digits as usize {
         return Err(Error::Rounding);
     }

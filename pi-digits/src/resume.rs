@@ -47,9 +47,7 @@ use super::{
 pub fn format_pi_resumable(digits: u32, algo: PiAlgo, path: &Path) -> Result<String, Error> {
     match run(digits, algo, path, None)? {
         Progress::Finished(text) => Ok(text),
-        Progress::Paused => {
-            Err(Error::PausedWithoutLimit)
-        }
+        Progress::Paused => Err(Error::PausedWithoutLimit),
     }
 }
 
@@ -164,7 +162,7 @@ fn chudnovsky(
     }
     let c = BigUint::from(CHUD_C);
     let q_factor = (&c * &c * c) / 24u32;
-    let (mut split, mut terms_done, saved_root) = match checkpoint::load_json::<ChudFile>(path)? {
+    let (split, terms_done, saved_root) = match checkpoint::load_json::<ChudFile>(path)? {
         None => (
             ChudSplit {
                 p: BigUint::from(1u32),
@@ -199,32 +197,35 @@ fn chudnovsky(
         }
     };
 
-    let mut extended = false;
-    while terms_done < needed {
-        let end = u32::try_from(checkpoint::next_doubling(
-            u64::from(terms_done),
-            u64::from(needed),
-        ))
-        .expect("next_doubling is capped by a u32 term count");
-        let block = split_chudnovsky(terms_done, end, &q_factor);
-        split = merge_chudnovsky(split, block);
-        terms_done = end;
-        extended = true;
-        if (terms_done < needed || limit.is_some())
-            && checkpoint::store_and_count(path, &chud_file(&split, terms_done, None), limit)?
-        {
-            return Ok(Progress::Paused);
-        }
-    }
-
     let root_current = saved_root
         .as_ref()
         .is_some_and(|(root_scale, _)| *root_scale == scale);
-    let (value, root) = {
-        let one = BigUint::from(10u32).pow(scale);
-        chudnovsky_value(one, scale, &split, saved_root)?
+    // The root depends only on the scale. Overlap it when this run will not stop early.
+    let overlap_root = limit.is_none() && needed >= checkpoint::PARALLEL_TERMS;
+    let ((split, terms_done, extension), root) = if overlap_root {
+        let (extension, root) = checkpoint::fork(
+            true,
+            || extend_chudnovsky(split, terms_done, needed, &q_factor, path, limit),
+            || chudnovsky_root(scale, saved_root),
+        );
+        (extension?, root)
+    } else {
+        let (split, terms_done, extension) =
+            extend_chudnovsky(split, terms_done, needed, &q_factor, path, limit)?;
+        if extension.paused {
+            return Ok(Progress::Paused);
+        }
+        (
+            (split, terms_done, extension),
+            chudnovsky_root(scale, saved_root),
+        )
     };
-    if !extended && root_current {
+    if extension.paused {
+        return Ok(Progress::Paused);
+    }
+
+    let value = chudnovsky_quotient(&split, &root)?;
+    if !extension.extended && root_current {
         return Ok(Progress::Finished((value, Saved::Ready)));
     }
     if limit.is_none() {
@@ -263,24 +264,65 @@ fn chud_file(split: &ChudSplit, terms_done: u32, root: Option<(u32, BigUint)>) -
     }
 }
 
-fn chudnovsky_value(
-    one: BigUint,
-    scale: u32,
-    split: &ChudSplit,
-    saved_root: Option<(u32, BigUint)>,
-) -> Result<(BigUint, BigUint), Error> {
-    let t = split
-        .t
-        .to_biguint()
-        .ok_or(Error::NegativeChudnovsky)?;
+struct ChudExtension {
+    paused: bool,
+    extended: bool,
+}
+
+fn extend_chudnovsky(
+    mut split: ChudSplit,
+    mut terms_done: u32,
+    needed: u32,
+    q_factor: &BigUint,
+    path: &Path,
+    limit: &mut Option<u32>,
+) -> Result<(ChudSplit, u32, ChudExtension), Error> {
+    let mut extended = false;
+    while terms_done < needed {
+        let end = u32::try_from(checkpoint::next_doubling(
+            u64::from(terms_done),
+            u64::from(needed),
+        ))
+        .expect("next_doubling is capped by a u32 term count");
+        let block = split_chudnovsky(terms_done, end, q_factor);
+        split = merge_chudnovsky(split, block);
+        terms_done = end;
+        extended = true;
+        if (terms_done < needed || limit.is_some())
+            && checkpoint::store_and_count(path, &chud_file(&split, terms_done, None), limit)?
+        {
+            return Ok((
+                split,
+                terms_done,
+                ChudExtension {
+                    paused: true,
+                    extended,
+                },
+            ));
+        }
+    }
+    Ok((
+        split,
+        terms_done,
+        ChudExtension {
+            paused: false,
+            extended,
+        },
+    ))
+}
+
+fn chudnovsky_root(scale: u32, saved_root: Option<(u32, BigUint)>) -> BigUint {
+    let one = BigUint::from(10u32).pow(scale);
     let n = BigUint::from(10005u32) * &one * &one;
-    drop(one);
-    let sqrt_scaled = match saved_root {
+    match saved_root {
         Some((root_scale, root)) => lift_root(&n, root, root_scale, scale),
         None => n.sqrt(),
-    };
-    let value = &split.q * 426_880u32 * &sqrt_scaled / t;
-    Ok((value, sqrt_scaled))
+    }
+}
+
+fn chudnovsky_quotient(split: &ChudSplit, sqrt_scaled: &BigUint) -> Result<BigUint, Error> {
+    let t = split.t.to_biguint().ok_or(Error::NegativeChudnovsky)?;
+    Ok(&split.q * 426_880u32 * sqrt_scaled / t)
 }
 
 /// Lift `floor(sqrt(10005 * 10^(2*root_scale)))` to `scale`.
@@ -300,11 +342,7 @@ fn lift_root(n: &BigUint, root: BigUint, root_scale: u32, scale: u32) -> BigUint
 ///
 /// The saved digits already approximate pi, so one or two Newton steps finish
 /// `sqrt(10005 * 10^(2*scale))` when no further Chudnovsky terms are required.
-fn chudnovsky_from_saved(
-    scale: u32,
-    path: &Path,
-    needed: u32,
-) -> Result<Option<BigUint>, Error> {
+fn chudnovsky_from_saved(scale: u32, path: &Path, needed: u32) -> Result<Option<BigUint>, Error> {
     let Some(saved) = checkpoint::read_summary(path)? else {
         return Ok(None);
     };
@@ -529,8 +567,11 @@ fn advance_atan(
     let mut dirty = false;
     while series(file, which).terms_done < needed {
         let start = series(file, which).terms_done;
-        let end = u32::try_from(checkpoint::next_doubling(u64::from(start), u64::from(needed)))
-            .expect("next_doubling is capped by a u32 term count");
+        let end = u32::try_from(checkpoint::next_doubling(
+            u64::from(start),
+            u64::from(needed),
+        ))
+        .expect("next_doubling is capped by a u32 term count");
         let block = split_arctan(start, end, &y);
         let merged = merge_arctan(take_split(series_mut(file, which)), block);
         let series = series_mut(file, which);
@@ -588,10 +629,7 @@ fn take_split(series: &mut AtanSeriesFile) -> AtanSplit {
 }
 
 fn atan_value(x: u32, one: &BigUint, series: &AtanSeriesFile) -> Result<BigUint, Error> {
-    let t = series
-        .t
-        .to_biguint()
-        .ok_or(Error::NegativeArctangent)?;
+    let t = series.t.to_biguint().ok_or(Error::NegativeArctangent)?;
     let x_int = BigUint::from(x);
     let numerator = t * one * &x_int;
     let denominator = &series.q * &series.p;
@@ -659,7 +697,13 @@ fn machin(
     if leading.paused {
         return Ok(Progress::Paused);
     }
-    let trailing = advance_taylor(Atan::TwoThirtyNine, path, &mut state, limit, limit.is_none())?;
+    let trailing = advance_taylor(
+        Atan::TwoThirtyNine,
+        path,
+        &mut state,
+        limit,
+        limit.is_none(),
+    )?;
     if trailing.paused {
         return Ok(Progress::Paused);
     }
@@ -696,10 +740,8 @@ fn advance_taylor(
     let x_squared = BigUint::from(x) * x;
     let mut dirty = false;
     while !taylor(file, which).done {
-        let target = checkpoint::next_doubling(
-            u64::from(taylor(file, which).steps),
-            u64::from(u32::MAX),
-        );
+        let target =
+            checkpoint::next_doubling(u64::from(taylor(file, which).steps), u64::from(u32::MAX));
         while u64::from(taylor(file, which).steps) < target {
             let series = taylor_mut(file, which);
             series.term /= &x_squared;

@@ -27,7 +27,7 @@ use std::path::{Path, PathBuf};
 
 use num_bigint::{BigInt, BigUint};
 use num_integer::Integer;
-use num_traits::Num;
+use num_traits::{Num, Zero};
 use serde::de::Error as _;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
@@ -221,11 +221,13 @@ pub fn store_json<T: Serialize + ?Sized>(path: &Path, value: &T) -> Result<(), E
 /// Returns [`Error`] when the file exists but cannot be read or parsed.
 pub fn load_json<T: for<'de> Deserialize<'de>>(path: &Path) -> Result<Option<T>, Error> {
     match File::open(path) {
-        Ok(file) => serde_json::from_reader(file).map(Some).map_err(|source| Error::Json {
-            action: "read",
-            path: path.to_path_buf(),
-            source,
-        }),
+        Ok(file) => serde_json::from_reader(file)
+            .map(Some)
+            .map_err(|source| Error::Json {
+                action: "read",
+                path: path.to_path_buf(),
+                source,
+            }),
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(source) => Err(Error::Read {
             path: path.to_path_buf(),
@@ -412,6 +414,120 @@ fn read_saved_digits(path: &Path) -> Result<Option<CheckpointSummary>, Error> {
     }))
 }
 
+/// Smallest term span whose two halves run at the same time.
+///
+/// Shorter spans, including every split the unit tests reach, stay on the caller thread.
+pub const PARALLEL_TERMS: u32 = 4_096;
+
+/// Smallest operand, in bits, whose independent products run at the same time.
+pub const PARALLEL_BITS: u64 = 1_000_000;
+
+/// Smallest `floor(log10(n))` estimate that [`decimal_digits`] splits across workers.
+///
+/// The estimate can be one short of the true length, so a value of this many
+/// digits may still use [`BigUint::to_string`].
+pub const PARALLEL_DECIMAL_DIGITS: u64 = 4_096;
+
+/// `floor(log10(2) * 2^64)`, rounded down so products never overshoot `floor(log10(n))`.
+const LOG10_2_FLOOR: u128 = 0x4d10_4d42_7de7_fbcc;
+
+/// Run `left` and `right` on separate workers when `parallel` is true.
+///
+/// Otherwise `left` runs to completion before `right`. The jobs must not use the
+/// same mutable data. Nested calls share one pool.
+pub fn fork<Left, Right, LeftOut, RightOut>(
+    parallel: bool,
+    left: Left,
+    right: Right,
+) -> (LeftOut, RightOut)
+where
+    Left: FnOnce() -> LeftOut + Send,
+    Right: FnOnce() -> RightOut + Send,
+    LeftOut: Send,
+    RightOut: Send,
+{
+    if parallel {
+        rayon::join(left, right)
+    } else {
+        (left(), right())
+    }
+}
+
+/// Decimal digits of `n`, the same characters as [`BigUint::to_string`].
+///
+/// A long value is divided by a power of ten and the two pieces are converted
+/// together. The low piece keeps leading zeros so the pieces concatenate.
+pub fn decimal_digits(n: &BigUint) -> String {
+    if n.is_zero() {
+        return "0".to_string();
+    }
+    let log10 = floor_log10_low(n);
+    let low_digits = log10 / 2;
+    if low_digits < 1 || log10 < PARALLEL_DECIMAL_DIGITS {
+        return n.to_string();
+    }
+    let Some(low_digits_u32) = u32::try_from(low_digits).ok() else {
+        return n.to_string();
+    };
+    let base = BigUint::from(10u32).pow(low_digits_u32);
+    let (quot, rem) = n.div_rem(&base);
+    let (high, low) = fork(
+        true,
+        || decimal_digits(&quot),
+        || decimal_fixed(&rem, low_digits),
+    );
+    let mut text = high;
+    text.push_str(&low);
+    text
+}
+
+/// `width` digits, with leading zeros.
+///
+/// `n` is less than `10^width`.
+fn decimal_fixed(n: &BigUint, width: u64) -> String {
+    if width < 2 || width < PARALLEL_DECIMAL_DIGITS {
+        return pad_decimal(n, width);
+    }
+    let low_digits = width / 2;
+    let Some(low_digits_u32) = u32::try_from(low_digits).ok() else {
+        return pad_decimal(n, width);
+    };
+    let base = BigUint::from(10u32).pow(low_digits_u32);
+    let (quot, rem) = n.div_rem(&base);
+    let (high, low) = fork(
+        true,
+        || decimal_fixed(&quot, width - low_digits),
+        || decimal_fixed(&rem, low_digits),
+    );
+    let mut text = high;
+    text.push_str(&low);
+    text
+}
+
+fn pad_decimal(n: &BigUint, width: u64) -> String {
+    let digits = n.to_string();
+    let Some(width) = usize::try_from(width).ok() else {
+        return digits;
+    };
+    if digits.len() >= width {
+        return digits;
+    }
+    let mut text = String::with_capacity(width);
+    text.extend(std::iter::repeat_n('0', width - digits.len()));
+    text.push_str(&digits);
+    text
+}
+
+/// A value no greater than `floor(log10(n))`.
+///
+/// `n` is at least 1. For every integer this crate formats, the result is exact
+/// or one too small, so a split on `result / 2` still leaves a non-zero quotient.
+fn floor_log10_low(n: &BigUint) -> u64 {
+    let log2 = n.bits() - 1;
+    let product = u128::from(log2) * LOG10_2_FLOOR;
+    u64::try_from(product >> 64).unwrap_or(u64::MAX)
+}
+
 /// Rounded display text and the unrounded fixed-point digits of `scaled`.
 ///
 /// `scaled` is an integer with `guard_digits` digits below the last displayed digit.
@@ -432,11 +548,11 @@ pub fn display_and_seed(
     let guard = BigUint::from(10u32).pow(guard_digits);
     let half = &guard / 2u32;
     let (kept, remainder) = scaled.div_rem(&guard);
-    let kept_text = kept.to_string();
+    let kept_text = decimal_digits(&kept);
     if kept_text.len() != digits as usize {
         return Err(Error::Rounding);
     }
-    let rem_text = remainder.to_string();
+    let rem_text = decimal_digits(&remainder);
     if rem_text.len() > guard_digits as usize {
         return Err(Error::Rounding);
     }
@@ -561,9 +677,10 @@ pub fn load_decimals(
                 .expect("missing keys were rejected before parsing");
             let signed = item.signed;
             jobs.push(scope.spawn(move || {
-                let text = std::str::from_utf8(&bytes[start..end]).map_err(|_| Error::Unreadable {
-                    path: path.to_path_buf(),
-                })?;
+                let text =
+                    std::str::from_utf8(&bytes[start..end]).map_err(|_| Error::Unreadable {
+                        path: path.to_path_buf(),
+                    })?;
                 if signed {
                     parse_int_stored(text)
                 } else {
@@ -585,13 +702,9 @@ pub fn load_decimals(
         if item.signed {
             ints.push(value);
         } else {
-            uints.push(
-                value
-                    .to_biguint()
-                    .ok_or_else(|| Error::Unreadable {
-                        path: path.to_path_buf(),
-                    })?,
-            );
+            uints.push(value.to_biguint().ok_or_else(|| Error::Unreadable {
+                path: path.to_path_buf(),
+            })?);
         }
     }
     Ok(Some(DecimalFields { uints, ints }))
@@ -840,9 +953,10 @@ pub fn store_output(path: &Path, digits: u32, text: &str) -> Result<(), Error> {
         let (start, end) = cur.value_bounds()?;
         match key.as_str() {
             "digits" => {
-                let token = std::str::from_utf8(&bytes[start..end]).map_err(|_| Error::Unreadable {
-                    path: path.to_path_buf(),
-                })?;
+                let token =
+                    std::str::from_utf8(&bytes[start..end]).map_err(|_| Error::Unreadable {
+                        path: path.to_path_buf(),
+                    })?;
                 if token.bytes().all(|byte| byte.is_ascii_digit()) {
                     let prev: u32 = token.parse().map_err(|_| Error::Unreadable {
                         path: path.to_path_buf(),
@@ -1426,8 +1540,7 @@ pub fn parse_uint_stored(text: &str) -> Result<BigUint, Error> {
         if hex.is_empty() || !hex.bytes().all(|byte| byte.is_ascii_hexdigit()) {
             return Err(Error::InvalidHex);
         }
-        return BigUint::from_str_radix(hex, 16)
-            .map_err(|_| Error::InvalidHex);
+        return BigUint::from_str_radix(hex, 16).map_err(|_| Error::InvalidHex);
     }
     parse_uint_decimal(text)
 }
@@ -1565,7 +1678,12 @@ mod tests {
             while done < scale {
                 let next = if done == 0 { 1 } else { (done * 2).min(scale) };
                 let rad = BigUint::from(5u32) * BigUint::from(10u32).pow(next * 2);
-                x = isqrt_from_seed(&rad, x * BigUint::from(10u32).pow(next - done), correct, next);
+                x = isqrt_from_seed(
+                    &rad,
+                    x * BigUint::from(10u32).pow(next - done),
+                    correct,
+                    next,
+                );
                 correct = next.max(1);
                 done = next;
                 assert_eq!(x, rad.sqrt(), "scale {done}");
@@ -1680,5 +1798,29 @@ mod tests {
                 .is_none()
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn decimal_digits_match_to_string() {
+        assert_eq!(decimal_digits(&BigUint::from(0u32)), "0");
+        assert_eq!(decimal_digits(&BigUint::from(10005u32)), "10005");
+        let below = BigUint::from(10u32).pow(100);
+        assert_eq!(decimal_digits(&below), below.to_string());
+
+        let width = u32::try_from(PARALLEL_DECIMAL_DIGITS).unwrap() + 64;
+        let pow = BigUint::from(10u32).pow(width);
+        assert_eq!(decimal_digits(&pow), pow.to_string());
+        let mixed = &pow * 12_345u32 + 67u32;
+        assert_eq!(decimal_digits(&mixed), mixed.to_string());
+        let nines = &pow - 1u32;
+        assert_eq!(decimal_digits(&nines), nines.to_string());
+        let sparse = &pow + BigUint::from(10u32).pow(10);
+        assert_eq!(decimal_digits(&sparse), sparse.to_string());
+    }
+
+    #[test]
+    fn fork_keeps_each_job_result() {
+        assert_eq!(fork(false, || 2u32, || 3u32), (2, 3));
+        assert_eq!(fork(true, || 2u32, || 3u32), (2, 3));
     }
 }

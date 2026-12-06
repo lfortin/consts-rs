@@ -45,7 +45,9 @@ pub enum Error {
     #[error("internal error: checkpoint paused without a write limit")]
     PausedWithoutLimit,
     /// Machin was saved at a different digit count.
-    #[error("{algo} checkpoint {path} was saved at {saved_digits} digits; this algorithm cannot continue to a different digit count")]
+    #[error(
+        "{algo} checkpoint {path} was saved at {saved_digits} digits; this algorithm cannot continue to a different digit count"
+    )]
     ScaleLocked {
         /// Algorithm name stored in the message.
         algo: &'static str,
@@ -159,7 +161,7 @@ fn format_scaled_pi(pi_scaled: BigUint, digits: u32) -> Result<String, Error> {
         kept += 1u32;
     }
 
-    let mut text = kept.to_string();
+    let mut text = checkpoint::decimal_digits(&kept);
     if text.len() != digits as usize {
         return Err(Error::Rounding);
     }
@@ -171,8 +173,12 @@ fn format_scaled_pi(pi_scaled: BigUint, digits: u32) -> Result<String, Error> {
 }
 
 fn pi_machin(one: BigUint) -> BigUint {
-    let atan5 = arctan_reciprocal(5, &one);
-    let atan239 = arctan_reciprocal(239, &one);
+    let parallel = one.bits() >= checkpoint::PARALLEL_BITS;
+    let (atan5, atan239) = checkpoint::fork(
+        parallel,
+        || arctan_reciprocal(5, &one),
+        || arctan_reciprocal(239, &one),
+    );
     drop(one);
     // pi/4 = 4*arctan(1/5) - arctan(1/239)
     (atan5 * 4u32 - atan239) * 4u32
@@ -209,8 +215,14 @@ fn arctan_reciprocal(x: u32, one: &BigUint) -> BigUint {
 }
 
 fn pi_binary_split(scale: u32) -> Result<BigUint, Error> {
-    let atan5 = arctan_parts(5, scale)?;
-    let atan239 = arctan_parts(239, scale)?;
+    let parallel = terms_needed(5, scale) >= checkpoint::PARALLEL_TERMS;
+    let (atan5, atan239) = checkpoint::fork(
+        parallel,
+        || arctan_parts(5, scale),
+        || arctan_parts(239, scale),
+    );
+    let atan5 = atan5?;
+    let atan239 = atan239?;
     let one = BigUint::from(10u32).pow(scale);
     let atan5 = atan_scaled(5, &one, atan5);
     let atan239 = atan_scaled(239, &one, atan239);
@@ -230,10 +242,7 @@ fn arctan_parts(x: u32, scale: u32) -> Result<AtanParts, Error> {
     let x_int = BigUint::from(x);
     let y = &x_int * &x_int;
     let split = split_arctan(0, terms, &y);
-    let t = split
-        .t
-        .to_biguint()
-        .ok_or(Error::NegativeArctangent)?;
+    let t = split.t.to_biguint().ok_or(Error::NegativeArctangent)?;
     Ok(AtanParts {
         t,
         denom: split.q * split.p,
@@ -279,19 +288,19 @@ const CHUD_C: u32 = 640_320;
 fn compute_pi_chudnovsky(scale: u32) -> Result<BigUint, Error> {
     let c = BigUint::from(CHUD_C);
     let q_factor = (&c * &c * c) / 24u32;
-    let split = split_chudnovsky(0, chudnovsky_terms(scale), &q_factor);
-    let t = split
-        .t
-        .to_biguint()
-        .ok_or(Error::NegativeChudnovsky)?;
-    // π * 10^scale = 426880 * √(10005) * 10^scale * q / t
-    let sqrt_scaled = {
-        let n = {
+    let terms = chudnovsky_terms(scale);
+    // √(10005) * 10^scale does not read the series.
+    let (split, sqrt_scaled) = checkpoint::fork(
+        terms >= checkpoint::PARALLEL_TERMS,
+        || split_chudnovsky(0, terms, &q_factor),
+        || {
             let one = BigUint::from(10u32).pow(scale);
-            BigUint::from(10005u32) * &one * &one
-        };
-        n.sqrt()
-    };
+            let n = BigUint::from(10005u32) * &one * &one;
+            n.sqrt()
+        },
+    );
+    let t = split.t.to_biguint().ok_or(Error::NegativeChudnovsky)?;
+    // π * 10^scale = 426880 * √(10005) * 10^scale * q / t
     Ok(split.q * 426_880u32 * sqrt_scaled / t)
 }
 
@@ -320,17 +329,41 @@ fn split_chudnovsky(start: u32, end: u32, q_factor: &BigUint) -> ChudSplit {
     }
 
     let mid = start.midpoint(end);
-    let left = split_chudnovsky(start, mid, q_factor);
-    let right = split_chudnovsky(mid, end, q_factor);
+    let (left, right) = checkpoint::fork(
+        end - start >= checkpoint::PARALLEL_TERMS,
+        || split_chudnovsky(start, mid, q_factor),
+        || split_chudnovsky(mid, end, q_factor),
+    );
     merge_chudnovsky(left, right)
 }
 
 fn merge_chudnovsky(left: ChudSplit, right: ChudSplit) -> ChudSplit {
-    let p = &left.p * &right.p;
-    let q = &left.q * &right.q;
-    // `t = left.t * right.q + left.p * right.t`. Move the factors after the products.
-    let t = left.t * BigInt::from(right.q) + BigInt::from(left.p) * right.t;
-    ChudSplit { p, q, t }
+    let parallel = left.p.bits() >= checkpoint::PARALLEL_BITS
+        || right.p.bits() >= checkpoint::PARALLEL_BITS
+        || left.q.bits() >= checkpoint::PARALLEL_BITS
+        || right.q.bits() >= checkpoint::PARALLEL_BITS;
+    if !parallel {
+        let p = &left.p * &right.p;
+        let q = &left.q * &right.q;
+        // `t = left.t * right.q + left.p * right.t`. Move the factors after the products.
+        let t = left.t * BigInt::from(right.q) + BigInt::from(left.p) * right.t;
+        return ChudSplit { p, q, t };
+    }
+    // `p`, `q`, and the two factors of `t` share no data dependency.
+    let ((p, q), (left_term, right_term)) = checkpoint::fork(
+        true,
+        || checkpoint::fork(true, || &left.p * &right.p, || &left.q * &right.q),
+        || {
+            let right_q = BigInt::from(right.q.clone());
+            let left_p = BigInt::from(left.p.clone());
+            checkpoint::fork(true, || &left.t * &right_q, || &left_p * &right.t)
+        },
+    );
+    ChudSplit {
+        p,
+        q,
+        t: left_term + right_term,
+    }
 }
 
 fn chudnovsky_term(k: u32, q_factor: &BigUint) -> ChudSplit {
@@ -371,8 +404,11 @@ fn split_arctan(start: u32, end: u32, y: &BigUint) -> AtanSplit {
     }
 
     let mid = start.midpoint(end);
-    let left = split_arctan(start, mid, y);
-    let right = split_arctan(mid, end, y);
+    let (left, right) = checkpoint::fork(
+        end - start >= checkpoint::PARALLEL_TERMS,
+        || split_arctan(start, mid, y),
+        || split_arctan(mid, end, y),
+    );
     merge_arctan(left, right)
 }
 
@@ -390,12 +426,33 @@ fn arctan_term(k: u32, y: &BigUint) -> AtanSplit {
 }
 
 fn merge_arctan(left: AtanSplit, right: AtanSplit) -> AtanSplit {
-    let right_scale = &right.p * &right.q;
-    let p = &left.p * &right.p;
-    let q = &left.q * &right.q;
-    // `t = left.t * (right.p * right.q) + right.t * left.q`.
-    let t = left.t * BigInt::from(right_scale) + right.t * BigInt::from(left.q);
-    AtanSplit { p, q, t }
+    let parallel = left.p.bits() >= checkpoint::PARALLEL_BITS
+        || right.p.bits() >= checkpoint::PARALLEL_BITS
+        || left.q.bits() >= checkpoint::PARALLEL_BITS
+        || right.q.bits() >= checkpoint::PARALLEL_BITS;
+    if !parallel {
+        let right_scale = &right.p * &right.q;
+        let p = &left.p * &right.p;
+        let q = &left.q * &right.q;
+        // `t = left.t * (right.p * right.q) + right.t * left.q`.
+        let t = left.t * BigInt::from(right_scale) + right.t * BigInt::from(left.q);
+        return AtanSplit { p, q, t };
+    }
+    // `t` waits on `right.p * right.q`. The other three products do not.
+    let ((p, q), right_scale) = checkpoint::fork(
+        true,
+        || checkpoint::fork(true, || &left.p * &right.p, || &left.q * &right.q),
+        || &right.p * &right.q,
+    );
+    let right_scale = BigInt::from(right_scale);
+    let left_q = BigInt::from(left.q);
+    let (left_term, right_term) =
+        checkpoint::fork(true, || &left.t * &right_scale, || &right.t * &left_q);
+    AtanSplit {
+        p,
+        q,
+        t: left_term + right_term,
+    }
 }
 
 #[cfg(test)]
@@ -420,7 +477,10 @@ mod tests {
         assert_eq!(format_pi(0).unwrap_err().to_string(), message);
         assert_eq!(format_pi(MAX_DIGITS + 1).unwrap_err().to_string(), message);
         for algo in [PiAlgo::Machin, PiAlgo::BinarySplit, PiAlgo::Chudnovsky] {
-            assert_eq!(format_pi_with_algo(0, algo).unwrap_err().to_string(), message);
+            assert_eq!(
+                format_pi_with_algo(0, algo).unwrap_err().to_string(),
+                message
+            );
             assert_eq!(
                 format_pi_with_algo(MAX_DIGITS + 1, algo)
                     .unwrap_err()

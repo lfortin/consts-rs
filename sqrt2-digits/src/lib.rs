@@ -126,7 +126,7 @@ fn format_scaled_sqrt2(sqrt2_scaled: BigUint, digits: u32) -> Result<String, Err
         kept += 1u32;
     }
 
-    let mut text = kept.to_string();
+    let mut text = checkpoint::decimal_digits(&kept);
     if text.len() != digits as usize {
         return Err(Error::Rounding);
     }
@@ -226,8 +226,14 @@ fn pell_pow(k: u64) -> (BigUint, BigUint) {
     }
     let (p, q) = pell_pow(k / 2);
     // (p + q√2)^2 = (p^2 + 2 q^2) + (2 p q)√2.
-    let p2 = &p * &p + ((&q * &q) << 1);
-    let q2 = (&p * &q) << 1;
+    let parallel = p.bits() >= checkpoint::PARALLEL_BITS || q.bits() >= checkpoint::PARALLEL_BITS;
+    let ((pp, qq), pq) = checkpoint::fork(
+        parallel,
+        || checkpoint::fork(parallel, || &p * &p, || &q * &q),
+        || &p * &q,
+    );
+    let p2 = pp + (qq << 1);
+    let q2 = pq << 1;
     if k.is_multiple_of(2) {
         (p2, q2)
     } else {

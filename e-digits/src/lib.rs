@@ -43,7 +43,9 @@ pub enum Error {
     #[error("internal error: checkpoint paused without a write limit")]
     PausedWithoutLimit,
     /// Taylor was saved at a different digit count.
-    #[error("{algo} checkpoint {path} was saved at {saved_digits} digits; this algorithm cannot continue to a different digit count")]
+    #[error(
+        "{algo} checkpoint {path} was saved at {saved_digits} digits; this algorithm cannot continue to a different digit count"
+    )]
     ScaleLocked {
         /// Algorithm name stored in the message.
         algo: String,
@@ -147,7 +149,7 @@ fn format_scaled_e(e_scaled: BigUint, digits: u32) -> Result<String, Error> {
         kept += 1u32;
     }
 
-    let mut text = kept.to_string();
+    let mut text = checkpoint::decimal_digits(&kept);
     if text.len() != digits as usize {
         return Err(Error::Rounding);
     }
@@ -230,14 +232,52 @@ fn split_e_cf(start: u32, end: u32) -> CfMat {
     }
 
     let mid = start.midpoint(end);
-    let left = split_e_cf(start, mid);
-    let right = split_e_cf(mid, end);
-    // [[p, r], [q, s]] = left * right.
+    let (left, right) = checkpoint::fork(
+        end - start >= checkpoint::PARALLEL_TERMS,
+        || split_e_cf(start, mid),
+        || split_e_cf(mid, end),
+    );
+    merge_e_cf(left, right)
+}
+
+/// `[[p, r], [q, s]] = left * right`. The eight products are independent.
+fn merge_e_cf(left: CfMat, right: CfMat) -> CfMat {
+    let parallel = left.p.bits() >= checkpoint::PARALLEL_BITS
+        || right.p.bits() >= checkpoint::PARALLEL_BITS
+        || left.q.bits() >= checkpoint::PARALLEL_BITS
+        || right.q.bits() >= checkpoint::PARALLEL_BITS
+        || left.r.bits() >= checkpoint::PARALLEL_BITS
+        || right.r.bits() >= checkpoint::PARALLEL_BITS;
+    if !parallel {
+        return CfMat {
+            p: &left.p * &right.p + &left.r * &right.q,
+            r: &left.p * &right.r + &left.r * &right.s,
+            q: &left.q * &right.p + &left.s * &right.q,
+            s: &left.q * &right.r + &left.s * &right.s,
+        };
+    }
+    let (((pp, rq), (pr, rs)), ((qp, sq), (qr, ss))) = checkpoint::fork(
+        true,
+        || {
+            checkpoint::fork(
+                true,
+                || checkpoint::fork(true, || &left.p * &right.p, || &left.r * &right.q),
+                || checkpoint::fork(true, || &left.p * &right.r, || &left.r * &right.s),
+            )
+        },
+        || {
+            checkpoint::fork(
+                true,
+                || checkpoint::fork(true, || &left.q * &right.p, || &left.s * &right.q),
+                || checkpoint::fork(true, || &left.q * &right.r, || &left.s * &right.s),
+            )
+        },
+    );
     CfMat {
-        p: &left.p * &right.p + &left.r * &right.q,
-        r: &left.p * &right.r + &left.r * &right.s,
-        q: &left.q * &right.p + &left.s * &right.q,
-        s: &left.q * &right.r + &left.s * &right.s,
+        p: pp + rq,
+        r: pr + rs,
+        q: qp + sq,
+        s: qr + ss,
     }
 }
 
@@ -362,12 +402,28 @@ fn split_factorial(start: u32, end: u32) -> FactorialSplit {
     }
 
     let mid = start.midpoint(end);
-    let left = split_factorial(start, mid);
-    let right = split_factorial(mid, end);
-    let t = left.t * &right.q + right.t;
+    let (left, right) = checkpoint::fork(
+        end - start >= checkpoint::PARALLEL_TERMS,
+        || split_factorial(start, mid),
+        || split_factorial(mid, end),
+    );
+    merge_factorial(left, right)
+}
+
+fn merge_factorial(left: FactorialSplit, right: FactorialSplit) -> FactorialSplit {
+    let parallel =
+        left.q.bits() >= checkpoint::PARALLEL_BITS || right.q.bits() >= checkpoint::PARALLEL_BITS;
+    if !parallel {
+        let t = left.t * &right.q + right.t;
+        return FactorialSplit {
+            q: left.q * right.q,
+            t,
+        };
+    }
+    let (q, product) = checkpoint::fork(true, || &left.q * &right.q, || &left.t * &right.q);
     FactorialSplit {
-        q: left.q * right.q,
-        t,
+        q,
+        t: product + right.t,
     }
 }
 
@@ -394,7 +450,10 @@ mod tests {
         assert_eq!(format_e(0).unwrap_err().to_string(), message);
         assert_eq!(format_e(MAX_DIGITS + 1).unwrap_err().to_string(), message);
         for algo in [EAlgo::Taylor, EAlgo::BinarySplit, EAlgo::Cf] {
-            assert_eq!(format_e_with_algo(0, algo).unwrap_err().to_string(), message);
+            assert_eq!(
+                format_e_with_algo(0, algo).unwrap_err().to_string(),
+                message
+            );
             assert_eq!(
                 format_e_with_algo(MAX_DIGITS + 1, algo)
                     .unwrap_err()
